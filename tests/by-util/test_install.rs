@@ -934,7 +934,7 @@ fn test_install_and_strip_with_program_hyphen() {
     let content = r#"#!/bin/sh
     case "$1" in
         "" | -*) exit 1 ;;
-        *) printf -- '%s\n' "$1" ;;
+        *) echo "install made the path safe: $1" ;;
     esac
     "#;
     write_strip_program(&scene, "no-hyphen", content);
@@ -950,7 +950,7 @@ fn test_install_and_strip_with_program_hyphen() {
         .arg("-dest")
         .succeeds()
         .no_stderr()
-        .stdout_is("./-dest\n");
+        .stdout_is("install made the path safe: ./-dest\n");
 
     scene
         .ucmd()
@@ -962,7 +962,7 @@ fn test_install_and_strip_with_program_hyphen() {
         .arg("./-dest")
         .succeeds()
         .no_stderr()
-        .stdout_is("./-dest\n");
+        .stdout_is("install made the path safe: ./-dest\n");
 }
 
 #[test]

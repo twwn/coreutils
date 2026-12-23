@@ -28,6 +28,7 @@ mv-error-target-not-directory = répertoire cible {$path} : N'est pas un répert
 mv-error-target = cible {$path}
 mv-error-target-directory = répertoire cible {$path}
 mv-error-failed-access-not-directory = impossible d'accéder à {$path} : N'est pas un répertoire
+mv-error-interrupted = interrompu
 mv-error-backup-with-no-clobber = impossible de combiner --backup avec -n/--no-clobber ou --update=none-fail
 mv-error-backup-with-exchange = impossible de combiner --backup avec --exchange, -n ou --update=none-fail
 mv-error-extra-operand = opérande supplémentaire {$operand}

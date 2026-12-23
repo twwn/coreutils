@@ -67,8 +67,8 @@ use uucore::translate;
 use uucore::update_control;
 
 // These are exposed for projects (e.g. nushell) that want to create an `Options` value, which
-// requires these enums
-pub use uucore::{backup_control::BackupMode, update_control::UpdateMode};
+// requires these types
+pub use uucore::{backup_control::BackupMode, interrupt::Interrupt, update_control::UpdateMode};
 use uucore::{format_usage, prompt_yes, show};
 
 use crate::error::MvError;
@@ -125,6 +125,11 @@ pub struct Options {
 
     /// `--no-copy` fail instead of copying when renaming fails
     pub no_copy: bool,
+
+    /// Lets a caller stop [`mv`] before the next file. A directory that was
+    /// being moved to another file system is then partly copied, with its
+    /// source still complete, as when Ctrl+C ends the `mv` program.
+    pub interrupt: Interrupt,
 }
 
 impl Default for Options {
@@ -143,6 +148,7 @@ impl Default for Options {
             context: None,
             exchange: false,
             no_copy: false,
+            interrupt: Interrupt::default(),
         }
     }
 }
@@ -271,6 +277,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         context,
         exchange,
         no_copy: matches.get_flag(OPT_NO_COPY),
+        interrupt: Interrupt::default(),
     };
 
     mv(&files[..], &opts)
@@ -421,6 +428,7 @@ fn determine_overwrite_mode(matches: &ArgMatches) -> OverwriteMode {
 fn scan_hardlinks(files: &[PathBuf], options: &Options) -> (HardlinkTracker, HardlinkGroupScanner) {
     let hardlink_options = HardlinkOptions {
         verbose: options.verbose || options.debug,
+        interrupt: options.interrupt.clone(),
     };
 
     let (tracker, mut scanner) = create_hardlink_context();
@@ -643,11 +651,20 @@ fn handle_multiple_paths(paths: &[PathBuf], opts: &Options) -> UResult<()> {
 /// 'target' is a directory. If 'target' does not exist, and source is a single
 /// file or directory, then 'source' will be renamed to 'target'.
 pub fn mv(files: &[OsString], opts: &Options) -> UResult<()> {
+    if opts.interrupt.is_set() {
+        return Err(MvError::Interrupted.into());
+    }
     let paths = parse_paths(files, opts);
+    let interrupted_or = |error| {
+        if opts.interrupt.is_set() {
+            return MvError::Interrupted.into();
+        }
+        error
+    };
 
     if opts.exchange {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        return exchange_paths(&paths, opts);
+        return exchange_paths(&paths, opts).map_err(interrupted_or);
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         return Err(USimpleError::new(
             1,
@@ -660,7 +677,7 @@ pub fn mv(files: &[OsString], opts: &Options) -> UResult<()> {
     }
 
     match paths.as_slice() {
-        [path0, path1] => handle_two_paths(path0, path1, opts),
+        [path0, path1] => handle_two_paths(path0, path1, opts).map_err(interrupted_or),
         _ => handle_multiple_paths(&paths, opts),
     }
 }
@@ -705,6 +722,9 @@ fn exchange_files_into_dir(sources: &[PathBuf], target_dir: &Path, opts: &Option
             continue;
         };
         if let Err(e) = exchange_two_paths(source, &target_dir.join(name), opts) {
+            if opts.interrupt.is_set() {
+                return Err(e);
+            }
             if e.to_string().is_empty() {
                 set_exit_code(e.code());
             } else {
@@ -744,6 +764,7 @@ fn exchange_two_paths(from: &Path, to: &Path, opts: &Options) -> UResult<()> {
         }
     }
 
+    opts.interrupt.check()?;
     renameat_with(CWD, from, CWD, to, RenameFlags::EXCHANGE)
         .map_err(io::Error::from)
         .map_err_context(
@@ -797,6 +818,9 @@ fn move_files_into_dir(files: &[PathBuf], target_dir: &Path, options: &Options) 
     };
 
     for sourcepath in files {
+        if options.interrupt.is_set() {
+            return Err(MvError::Interrupted.into());
+        }
         if sourcepath.symlink_metadata().is_err() {
             show!(MvError::NoSuchFile(sourcepath.quote().to_string()));
             continue;
@@ -843,6 +867,7 @@ fn move_files_into_dir(files: &[PathBuf], target_dir: &Path, options: &Options) 
             hardlink_params.0,
             hardlink_params.1,
         ) {
+            Err(_) if options.interrupt.is_set() => return Err(MvError::Interrupted.into()),
             Err(e) if e.to_string().is_empty() => set_exit_code(1),
             Err(e) => {
                 let e = cannot_move_error(e, sourcepath, &targetpath);
@@ -930,6 +955,8 @@ fn rename(
         if !should_replace(from, to, opts)? {
             return Ok(());
         }
+        // Before the target is renamed to its backup.
+        opts.interrupt.check()?;
 
         backup_path = backup_control::get_backup_path(opts.backup, to, &opts.suffix);
         if let Some(ref backup_path) = backup_path {
@@ -940,6 +967,7 @@ fn rename(
                 display_manager,
                 false,
                 opts.no_copy,
+                &opts.interrupt,
                 None,
                 None,
             )?;
@@ -983,6 +1011,7 @@ fn rename(
             display_manager,
             opts.verbose,
             opts.no_copy,
+            &opts.interrupt,
             hardlink_tracker,
             hardlink_scanner,
         )?;
@@ -995,6 +1024,7 @@ fn rename(
             display_manager,
             opts.verbose,
             opts.no_copy,
+            &opts.interrupt,
             None,
             None,
         )?;
@@ -1058,12 +1088,14 @@ fn cannot_move_error(e: io::Error, source: &Path, target: &Path) -> Box<dyn UErr
     e.map_err_context(|| message)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rename_with_fallback(
     from: &Path,
     to: &Path,
     display_manager: Option<&MultiProgress>,
     verbose: bool,
     no_copy: bool,
+    interrupt: &Interrupt,
     #[cfg(unix)] hardlink_tracker: Option<&mut HardlinkTracker>,
     #[cfg(unix)] hardlink_scanner: Option<&HardlinkGroupScanner>,
     #[cfg(not(unix))] _hardlink_tracker: Option<()>,
@@ -1093,13 +1125,17 @@ fn rename_with_fallback(
                     hardlink_tracker,
                     hardlink_scanner,
                     from,
-                    &HardlinkOptions { verbose },
+                    &HardlinkOptions {
+                        verbose,
+                        interrupt: interrupt.clone(),
+                    },
                     |tracker, scanner| {
                         rename_dir_fallback(
                             from,
                             to,
                             display_manager,
                             verbose,
+                            interrupt,
                             Some(tracker),
                             Some(scanner),
                         )
@@ -1108,7 +1144,7 @@ fn rename_with_fallback(
             }
             #[cfg(not(unix))]
             {
-                rename_dir_fallback(from, to, display_manager, verbose)
+                rename_dir_fallback(from, to, display_manager, verbose, interrupt)
             }
         } else if is_fifo(file_type) {
             rename_fifo_fallback(from, to)
@@ -1119,7 +1155,10 @@ fn rename_with_fallback(
                     hardlink_tracker,
                     hardlink_scanner,
                     from,
-                    &HardlinkOptions { verbose },
+                    &HardlinkOptions {
+                        verbose,
+                        interrupt: interrupt.clone(),
+                    },
                     |tracker, scanner| rename_file_fallback(from, to, Some(tracker), Some(scanner)),
                 )
             }
@@ -1229,6 +1268,7 @@ fn rename_dir_fallback(
     to: &Path,
     display_manager: Option<&MultiProgress>,
     verbose: bool,
+    interrupt: &Interrupt,
     #[cfg(unix)] hardlink_tracker: Option<&mut HardlinkTracker>,
     #[cfg(unix)] hardlink_scanner: Option<&HardlinkGroupScanner>,
 ) -> io::Result<()> {
@@ -1284,6 +1324,7 @@ fn rename_dir_fallback(
         #[cfg(unix)]
         hardlink_scanner,
         verbose,
+        interrupt,
         progress_bar.as_ref(),
         display_manager,
     );
@@ -1366,12 +1407,14 @@ fn get_dir_size(path: &Path) -> io::Result<u64> {
     Ok(size)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_dir_contents(
     from: &Path,
     to: &Path,
     #[cfg(unix)] hardlink_tracker: Option<&mut HardlinkTracker>,
     #[cfg(unix)] hardlink_scanner: Option<&HardlinkGroupScanner>,
     verbose: bool,
+    interrupt: &Interrupt,
     progress_bar: Option<&ProgressBar>,
     display_manager: Option<&MultiProgress>,
 ) -> io::Result<()> {
@@ -1390,6 +1433,7 @@ fn copy_dir_contents(
                 tracker,
                 scanner,
                 verbose,
+                interrupt,
                 progress_bar,
                 display_manager,
             )?;
@@ -1397,18 +1441,20 @@ fn copy_dir_contents(
     }
     #[cfg(not(unix))]
     {
-        copy_dir_contents_recursive(from, to, verbose, progress_bar, display_manager)?;
+        copy_dir_contents_recursive(from, to, verbose, interrupt, progress_bar, display_manager)?;
     }
 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_dir_contents_recursive(
     from_dir: &Path,
     to_dir: &Path,
     #[cfg(unix)] hardlink_tracker: &mut HardlinkTracker,
     #[cfg(unix)] hardlink_scanner: &HardlinkGroupScanner,
     verbose: bool,
+    interrupt: &Interrupt,
     progress_bar: Option<&ProgressBar>,
     display_manager: Option<&MultiProgress>,
 ) -> io::Result<()> {
@@ -1429,6 +1475,7 @@ fn copy_dir_contents_recursive(
     let entries = fs::read_dir(from_dir)?;
 
     for entry in entries {
+        interrupt.check()?;
         let entry = entry?;
         let from_path = entry.path();
         let file_name = from_path.file_name().unwrap();
@@ -1476,6 +1523,7 @@ fn copy_dir_contents_recursive(
                 #[cfg(unix)]
                 hardlink_scanner,
                 verbose,
+                interrupt,
                 progress_bar,
                 display_manager,
             )?;
@@ -1888,4 +1936,119 @@ fn can_delete_file(_: &Path) -> bool {
     // rename() failing with errors other than EXDEV means the operation cannot
     // succeed even with a copy+delete approach (e.g. permission errors).
     false
+}
+
+// `std::env::temp_dir` aborts under WASI.
+#[cfg(all(test, not(target_os = "wasi")))]
+mod tests {
+    use super::*;
+
+    fn interrupted() -> Interrupt {
+        Interrupt::new(std::sync::Arc::new(true.into()))
+    }
+
+    #[test]
+    fn test_mv_stops_once_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b, target, folder] = ["a", "b", "target", "folder"].map(|n| dir.path().join(n));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("b"), "old").unwrap();
+        let options = Options {
+            interrupt: interrupted(),
+            ..Options::default()
+        };
+        for args in [vec![&a, &target], vec![&a, &b], vec![&a, &b, &folder]] {
+            let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+            let error = mv(&args, &options).unwrap_err();
+            assert_eq!(error.to_string(), MvError::Interrupted.to_string());
+        }
+        // Also when the flag is set later
+        let error = move_files_into_dir(&[a.clone(), b.clone()], &folder, &options).unwrap_err();
+        assert_eq!(error.to_string(), MvError::Interrupted.to_string());
+        let backup = Options {
+            backup: BackupMode::Simple,
+            suffix: "~".into(),
+            ..options.clone()
+        };
+        assert!(rename(&b, &folder.join("b"), &backup, None, None, None).is_err());
+        assert!(!folder.join("b~").exists());
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(exchange_files_into_dir(std::slice::from_ref(&b), &folder, &options).is_err());
+        assert_eq!(fs::read(&a).unwrap(), b"a");
+        assert_eq!(fs::read(&b).unwrap(), b"b");
+        assert_eq!(fs::read(folder.join("b")).unwrap(), b"old");
+        assert!(!target.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_mv_stops_inside_a_directory() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        const FILES: usize = 2000;
+        let count = |path: &Path| fs::read_dir(path).map_or(0, Iterator::count);
+        // To another file system, first onto a new name, then into a folder
+        for into_folder in [false, true] {
+            let dir = tempfile::tempdir_in(".").unwrap();
+            let other_fs = tempfile::tempdir_in("/dev/shm/").unwrap();
+            let [source, file] = ["source", "file"].map(|n| dir.path().join(n));
+            fs::create_dir(&source).unwrap();
+            for i in 0..FILES {
+                fs::write(source.join(i.to_string()), "data").unwrap();
+            }
+            fs::write(&file, "data").unwrap();
+            let target = other_fs.path().join("source");
+            let args = if into_folder {
+                vec![file, source.clone(), other_fs.path().into()]
+            } else {
+                vec![source.clone(), target.clone()]
+            };
+            let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+            let flag = std::sync::Arc::new(AtomicBool::new(false));
+            let options = Options {
+                interrupt: Interrupt::new(std::sync::Arc::clone(&flag)),
+                ..Options::default()
+            };
+            let error = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let start = Instant::now();
+                    while count(&target) == 0 && start.elapsed() < Duration::from_secs(10) {
+                        std::thread::yield_now();
+                    }
+                    flag.store(true, Ordering::Relaxed);
+                });
+                mv(&args, &options).unwrap_err()
+            });
+            assert_eq!(error.to_string(), MvError::Interrupted.to_string());
+            assert_eq!(count(&source), FILES);
+            assert!(count(&target) < FILES);
+        }
+    }
+
+    #[test]
+    fn test_directory_fallback_keeps_source_once_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("file"), "data").unwrap();
+        let target = dir.path().join("target");
+        #[cfg(unix)]
+        let (mut tracker, scanner) = create_hardlink_context();
+        let result = rename_dir_fallback(
+            &source,
+            &target,
+            None,
+            false,
+            &interrupted(),
+            #[cfg(unix)]
+            Some(&mut tracker),
+            #[cfg(unix)]
+            Some(&scanner),
+        );
+        assert!(result.is_err());
+        assert!(source.join("file").exists());
+        assert!(is_empty_dir(&target));
+    }
 }

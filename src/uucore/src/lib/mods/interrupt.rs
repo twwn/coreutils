@@ -23,6 +23,15 @@ impl Interrupt {
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
+
+    /// Returns an error once the flag is set, for code that returns
+    /// [`std::io::Result`].
+    pub fn check(&self) -> std::io::Result<()> {
+        if self.is_set() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    }
 }
 
 /// Two are equal when they share the flag, or when neither has one.

@@ -26,6 +26,9 @@ pub enum MvError {
     TargetNotADirectory(String),
     #[error("{}", translate!("mv-error-failed-access-not-directory", "path" => .0))]
     FailedToAccessNotADirectory(String),
+    /// [`crate::Options::interrupt`] was set.
+    #[error("{}", translate!("mv-error-interrupted"))]
+    Interrupted,
 }
 
 impl UError for MvError {}

@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use uucore::display::Quotable;
 use uucore::fs::FileInfo;
+use uucore::interrupt::Interrupt;
 use uucore::translate;
 
 /// Tracks hardlinks during cross-partition moves to preserve them
@@ -41,6 +42,8 @@ pub struct HardlinkGroupScanner {
 pub struct HardlinkOptions {
     /// Whether to show verbose output about hardlink operations
     pub verbose: bool,
+    /// Ends the scan once it is set
+    pub interrupt: Interrupt,
 }
 
 /// Errors that can occur during hardlink operations
@@ -146,7 +149,7 @@ impl HardlinkGroupScanner {
         self.source_files = files.to_vec();
 
         for file in files {
-            if let Err(e) = self.scan_single_path(file)
+            if let Err(e) = self.scan_single_path(file, options)
                 && options.verbose
             {
                 // Only show warnings for verbose mode
@@ -177,13 +180,13 @@ impl HardlinkGroupScanner {
     }
 
     /// Scan a single path (file or directory)
-    fn scan_single_path(&mut self, path: &Path) -> io::Result<()> {
+    fn scan_single_path(&mut self, path: &Path, options: &HardlinkOptions) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
 
         let metadata = path.symlink_metadata()?;
         if metadata.is_dir() {
             // Recursively scan directory contents
-            self.scan_directory_recursive(path)?;
+            self.scan_directory_recursive(path, options)?;
         } else if metadata.is_file() && metadata.nlink() > 1 {
             let key = FileInfo::from(&metadata);
             self.hardlink_groups
@@ -195,15 +198,22 @@ impl HardlinkGroupScanner {
     }
 
     /// Recursively scan a directory for hardlinked files
-    fn scan_directory_recursive(&mut self, dir: &Path) -> io::Result<()> {
+    fn scan_directory_recursive(
+        &mut self,
+        dir: &Path,
+        options: &HardlinkOptions,
+    ) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
 
         let entries = std::fs::read_dir(dir)?;
         for entry in entries {
+            if options.interrupt.is_set() {
+                return Ok(());
+            }
             let entry = entry?;
 
             if entry.file_type()?.is_dir() {
-                self.scan_directory_recursive(&entry.path())?;
+                self.scan_directory_recursive(&entry.path(), options)?;
             } else {
                 let metadata = entry.metadata()?;
                 if metadata.is_file() && metadata.nlink() > 1 {
@@ -307,5 +317,26 @@ mod tests {
         let stats = scanner.stats();
         assert_eq!(stats.total_groups, 0);
         assert_eq!(stats.total_files, 0);
+    }
+
+    #[test]
+    fn test_scan_stops_once_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "").unwrap();
+        std::fs::hard_link(dir.path().join("a"), dir.path().join("b")).unwrap();
+        let total_files = |interrupt| {
+            let mut scanner = HardlinkGroupScanner::new();
+            let options = HardlinkOptions {
+                interrupt,
+                ..HardlinkOptions::default()
+            };
+            scanner.scan_files(&[dir.path().to_path_buf()], &options);
+            scanner.stats().total_files
+        };
+        assert_eq!(total_files(Interrupt::default()), 2);
+        assert_eq!(
+            total_files(Interrupt::new(std::sync::Arc::new(true.into()))),
+            0
+        );
     }
 }

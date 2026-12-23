@@ -1155,8 +1155,15 @@ fn rename_fifo_fallback(_from: &Path, _to: &Path) -> io::Result<()> {
 
 /// Move the given symlink to the given destination. On Windows, dangling
 /// symlinks return an error.
-#[cfg(unix)]
 fn rename_symlink_fallback(from: &Path, to: &Path) -> io::Result<()> {
+    copy_symlink(from, to)?;
+    fs::remove_file(from)
+}
+
+/// Copy the given symlink to the given destination. On Windows, dangling
+/// symlinks return an error.
+#[cfg(unix)]
+fn copy_symlink(from: &Path, to: &Path) -> io::Result<()> {
     // Reading the link changes its access time.
     #[cfg(not(target_os = "redox"))]
     let from_meta = from.symlink_metadata()?;
@@ -1192,10 +1199,10 @@ fn rename_symlink_fallback(from: &Path, to: &Path) -> io::Result<()> {
     let _ = preserve_ownership(from, to);
     #[cfg(not(target_os = "redox"))]
     preserve_times_by_path(&from_meta, to);
-    fs::remove_file(from)
+    Ok(())
 }
 #[cfg(windows)]
-fn rename_symlink_fallback(from: &Path, to: &Path) -> io::Result<()> {
+fn copy_symlink(from: &Path, to: &Path) -> io::Result<()> {
     let path_symlink_points_to = fs::read_link(from)?;
     if path_symlink_points_to.exists() {
         if path_symlink_points_to.is_dir() {
@@ -1203,7 +1210,7 @@ fn rename_symlink_fallback(from: &Path, to: &Path) -> io::Result<()> {
         } else {
             windows::fs::symlink_file(&path_symlink_points_to, to)?;
         }
-        fs::remove_file(from)
+        Ok(())
     } else {
         Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -1213,7 +1220,7 @@ fn rename_symlink_fallback(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "wasi")]
-fn rename_symlink_fallback(_from: &Path, _to: &Path) -> io::Result<()> {
+fn copy_symlink(_from: &Path, _to: &Path) -> io::Result<()> {
     Err(io::Error::other(translate!("mv-error-no-symlink-support")))
 }
 
@@ -1264,7 +1271,7 @@ fn rename_dir_fallback(
             .unwrap_or_else(|_| FxHashMap::default())
     };
 
-    // Moving the symlinks out of `from` changes its times, so read them first.
+    // Reading the directory changes its access time, so get the times first.
     #[cfg(unix)]
     let from_meta = from.symlink_metadata()?;
 
@@ -1445,7 +1452,7 @@ fn copy_dir_contents_recursive(
             }
             #[cfg(not(unix))]
             {
-                rename_symlink_fallback(&from_path, &to_path)?;
+                copy_symlink(&from_path, &to_path)?;
             }
 
             print_verbose(&from_path, &to_path);
@@ -1496,7 +1503,7 @@ fn copy_dir_contents_recursive(
         }
 
         if let Some(pb) = progress_bar
-            && let Ok(metadata) = from_path.metadata()
+            && let Ok(metadata) = from_path.symlink_metadata()
         {
             pb.inc(metadata.len());
         }
@@ -1607,9 +1614,9 @@ fn copy_file_with_hardlinks_helper(
     }
 
     if from.is_symlink() {
-        // Copy a symlink file (no-follow).
-        // rename_symlink_fallback already preserves ownership and removes the source.
-        rename_symlink_fallback(from, to)?;
+        // Copy a symlink file (no-follow), with its ownership. The source is
+        // removed with its directory, once everything in it is copied.
+        copy_symlink(from, to)?;
     } else if is_fifo(from.symlink_metadata()?.file_type()) {
         // rustix::fs::mkfifoat is linux only
         nix::unistd::mkfifo(to, nix::sys::stat::Mode::from_bits_truncate(0o666))?;

@@ -2348,6 +2348,39 @@ mod inter_partition_copying {
         }
     }
 
+    // When a directory can't be copied completely, its symlinks stay in the source too.
+    #[uutests::wasi_ignore(HostPathsNotVisible)]
+    #[test]
+    pub(crate) fn test_mv_inter_partition_failure_keeps_symlinks_in_source() {
+        if rustix::process::geteuid().is_root() {
+            println!("test skipped: root can read any file");
+            return;
+        }
+        let scene = TestScenario::new(util_name!());
+        let at = &scene.fixtures;
+        at.mkdir("dir");
+        at.write("dir/unreadable", "");
+        set_permissions(at.plus("dir/unreadable"), PermissionsExt::from_mode(0o000))
+            .expect("Unable to set the mode of dir/unreadable");
+        // Several, as the order in which the entries are copied is not known.
+        for i in 0..20 {
+            at.symlink_file("target", format!("dir/link{i}"));
+        }
+        let other_fs_tempdir =
+            TempDir::new_in("/dev/shm/").expect("Unable to create temp directory");
+
+        scene
+            .ucmd()
+            .arg("dir")
+            .arg(other_fs_tempdir.path())
+            .fails()
+            .stderr_contains("Permission denied");
+
+        for i in 0..20 {
+            assert!(at.is_symlink(format!("dir/link{i}")));
+        }
+    }
+
     // Directories below the moved one keep their mode and their ACL (#15784).
     #[uutests::wasi_ignore(HostPathsNotVisible)]
     #[test]

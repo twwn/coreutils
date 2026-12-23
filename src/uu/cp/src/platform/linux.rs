@@ -20,8 +20,8 @@ use uucore::safe_copy::{create_dest_restrictive, open_source};
 use uucore::translate;
 
 use crate::{
-    CopyDebug, CopyResult, CpError, OffloadReflinkDebug, ReflinkMode, SparseDebug, SparseMode,
-    is_stream,
+    CopyDebug, CopyResult, CpError, Interrupt, OffloadReflinkDebug, ReflinkMode, SparseDebug,
+    SparseMode, is_stream,
 };
 
 // Create the destination. It is followed when it is a pre-existing symlink,
@@ -76,6 +76,7 @@ fn clone(
     dest: &Path,
     fallback: CloneFallback,
     context: &str,
+    interrupt: &Interrupt,
 ) -> CopyResult<()> {
     // Only needed to decide whether a failed --reflink=always clone should
     // clean up the dest, so skip the lstat for the other fallbacks.
@@ -97,11 +98,13 @@ fn clone(
                 }
                 Err(CpError::IoErrContext(err.into(), context.to_owned()))
             }
-            CloneFallback::FSCopy => buf_copy::copy_fast(src_file, &mut dst_file)
-                .map_err(|e| CpError::IoErrContext(e, context.to_owned())),
-            CloneFallback::SparseCopy => sparse_copy_fd(src_file, &dst_file, context),
+            CloneFallback::FSCopy => {
+                buf_copy::copy_interruptible(src_file, &mut dst_file, interrupt)
+                    .map_err(|e| CpError::IoErrContext(e, context.to_owned()))
+            }
+            CloneFallback::SparseCopy => sparse_copy_fd(src_file, &dst_file, context, interrupt),
             CloneFallback::SparseCopyWithoutHole => {
-                sparse_copy_without_hole_fd(src_file, &dst_file, context)
+                sparse_copy_without_hole_fd(src_file, &dst_file, context, interrupt)
             }
         };
     }
@@ -152,7 +155,12 @@ fn check_sparse_detection(src_file: &File) -> io::Result<bool> {
 
 /// Optimized [`sparse_copy_fd`] doesn't create holes for large sequences of zeros in non `sparse_files`
 /// Used when `--sparse=auto`
-fn sparse_copy_without_hole_fd(src_file: &File, dst_file: &File, context: &str) -> CopyResult<()> {
+fn sparse_copy_without_hole_fd(
+    src_file: &File,
+    dst_file: &File,
+    context: &str,
+    interrupt: &Interrupt,
+) -> CopyResult<()> {
     let ctx_err = |e: io::Error| CpError::IoErrContext(e, context.to_owned());
 
     let size = src_file.metadata().map_err(ctx_err)?.size();
@@ -172,6 +180,7 @@ fn sparse_copy_without_hole_fd(src_file: &File, dst_file: &File, context: &str) 
         let len = hole - current_offset;
         // Read and write data in chunks of `step` while reusing the same buffer
         for i in (0..len).step_by(step) {
+            interrupt.check().map_err(ctx_err)?;
             // Ensure we don't read past the end of the file or the start of
             // the next hole. Take the min in u64: casting `len - i` first
             // would truncate extents of 4 GiB and more on 32-bit targets.
@@ -190,7 +199,12 @@ fn sparse_copy_without_hole_fd(src_file: &File, dst_file: &File, context: &str) 
 }
 /// Perform a sparse copy from one file to another.
 /// Creates a holes for large sequences of zeros in `non_sparse_files`, used for `--sparse=always`
-fn sparse_copy_fd(src_file: &mut File, dst_file: &File, context: &str) -> CopyResult<()> {
+fn sparse_copy_fd(
+    src_file: &mut File,
+    dst_file: &File,
+    context: &str,
+    interrupt: &Interrupt,
+) -> CopyResult<()> {
     let ctx_err = |e: io::Error| CpError::IoErrContext(e, context.to_owned());
 
     // Keep the size as u64: on 32-bit targets a usize conversion would
@@ -206,6 +220,7 @@ fn sparse_copy_fd(src_file: &mut File, dst_file: &File, context: &str) -> CopyRe
     // file extent mappings:
     // https://www.kernel.org/doc/html/latest/filesystems/fiemap.html
     while current_offset < size {
+        interrupt.check().map_err(ctx_err)?;
         let this_read = src_file.read(&mut buf).map_err(ctx_err)?;
         if this_read == 0 {
             // EOF before the size seen at fstat time (source truncated
@@ -232,7 +247,13 @@ fn check_dest_is_fifo(dest: &Path) -> bool {
 }
 
 /// Copy the contents of a stream from `source` to `dest`.
-fn copy_stream<P>(source: P, dest: P, nofollow: bool, context: &str) -> CopyResult<()>
+fn copy_stream<P>(
+    source: P,
+    dest: P,
+    nofollow: bool,
+    context: &str,
+    interrupt: &Interrupt,
+) -> CopyResult<()>
 where
     P: AsRef<Path>,
 {
@@ -275,7 +296,7 @@ where
         dst_file.set_len(0).map_err(ctx_err)?;
     }
 
-    buf_copy::copy_fast(&mut src_file, &mut dst_file)
+    buf_copy::copy_interruptible(&mut src_file, &mut dst_file, interrupt)
         .map_err(|e| io::Error::other(format!("{e}")))
         .map_err(ctx_err)?;
 
@@ -289,6 +310,7 @@ where
 /// path separately, costing three opens per copy and letting the strategy be
 /// decided from one file while the bytes came from whatever the path named
 /// later (#13185).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn copy_on_write(
     source: &Path,
     dest: &Path,
@@ -297,6 +319,7 @@ pub(crate) fn copy_on_write(
     context: &str,
     source_is_stream: bool,
     nofollow: bool,
+    interrupt: &Interrupt,
 ) -> CopyResult<CopyDebug> {
     let mut copy_debug = CopyDebug {
         offload: OffloadReflinkDebug::Unknown,
@@ -310,7 +333,7 @@ pub(crate) fn copy_on_write(
             copy_debug.reflink = OffloadReflinkDebug::No;
             if source_is_stream {
                 copy_debug.offload = OffloadReflinkDebug::Avoided;
-                copy_stream(source, dest, nofollow, context)
+                copy_stream(source, dest, nofollow, context, interrupt)
             } else {
                 let mut src_file = open_source(source, nofollow)
                     .map_err(|e| CpError::SourceOpenError(e, context.to_owned()))?;
@@ -323,9 +346,11 @@ pub(crate) fn copy_on_write(
 
                 let mut dst_file = create_dest(dest)?;
                 match copy_method {
-                    CopyMethod::FSCopy => buf_copy::copy_fast(&mut src_file, &mut dst_file)
-                        .map_err(|e| CpError::IoErrContext(e, context.to_owned())),
-                    _ => sparse_copy_fd(&mut src_file, &dst_file, context),
+                    CopyMethod::FSCopy => {
+                        buf_copy::copy_interruptible(&mut src_file, &mut dst_file, interrupt)
+                            .map_err(|e| CpError::IoErrContext(e, context.to_owned()))
+                    }
+                    _ => sparse_copy_fd(&mut src_file, &dst_file, context, interrupt),
                 }
             }
         }
@@ -334,7 +359,7 @@ pub(crate) fn copy_on_write(
 
             if source_is_stream {
                 copy_debug.offload = OffloadReflinkDebug::Avoided;
-                copy_stream(source, dest, nofollow, context)
+                copy_stream(source, dest, nofollow, context, interrupt)
             } else {
                 let mut src_file = open_source(source, nofollow)
                     .map_err(|e| CpError::SourceOpenError(e, context.to_owned()))?;
@@ -343,7 +368,7 @@ pub(crate) fn copy_on_write(
                     copy_debug = debug;
                 }
                 let mut dst_file = create_dest(dest)?;
-                buf_copy::copy_fast(&mut src_file, &mut dst_file)
+                buf_copy::copy_interruptible(&mut src_file, &mut dst_file, interrupt)
                     .map_err(|e| CpError::IoErrContext(e, context.to_owned()))
             }
         }
@@ -352,7 +377,7 @@ pub(crate) fn copy_on_write(
 
             if source_is_stream {
                 copy_debug.offload = OffloadReflinkDebug::Avoided;
-                copy_stream(source, dest, nofollow, context)
+                copy_stream(source, dest, nofollow, context, interrupt)
             } else {
                 let mut src_file = open_source(source, nofollow)
                     .map_err(|e| CpError::SourceOpenError(e, context.to_owned()))?;
@@ -366,9 +391,9 @@ pub(crate) fn copy_on_write(
                 let mut dst_file = create_dest(dest)?;
                 match copy_method {
                     CopyMethod::SparseCopyWithoutHole => {
-                        sparse_copy_without_hole_fd(&src_file, &dst_file, context)
+                        sparse_copy_without_hole_fd(&src_file, &dst_file, context, interrupt)
                     }
-                    _ => buf_copy::copy_fast(&mut src_file, &mut dst_file)
+                    _ => buf_copy::copy_interruptible(&mut src_file, &mut dst_file, interrupt)
                         .map_err(|e| CpError::IoErrContext(e, context.to_owned())),
                 }
             }
@@ -378,7 +403,7 @@ pub(crate) fn copy_on_write(
             // SparseMode::Always
             if source_is_stream {
                 copy_debug.offload = OffloadReflinkDebug::Avoided;
-                copy_stream(source, dest, nofollow, context)
+                copy_stream(source, dest, nofollow, context, interrupt)
             } else {
                 let mut src_file = open_source(source, nofollow)
                     .map_err(|e| CpError::SourceOpenError(e, context.to_owned()))?;
@@ -389,12 +414,11 @@ pub(crate) fn copy_on_write(
                     copy_method = method;
                 }
 
-                match copy_method {
-                    CopyMethod::FSCopy => {
-                        clone(&mut src_file, dest, CloneFallback::FSCopy, context)
-                    }
-                    _ => clone(&mut src_file, dest, CloneFallback::SparseCopy, context),
-                }
+                let fallback = match copy_method {
+                    CopyMethod::FSCopy => CloneFallback::FSCopy,
+                    _ => CloneFallback::SparseCopy,
+                };
+                clone(&mut src_file, dest, fallback, context, interrupt)
             }
         }
 
@@ -402,7 +426,7 @@ pub(crate) fn copy_on_write(
             copy_debug.reflink = OffloadReflinkDebug::No;
             if source_is_stream {
                 copy_debug.offload = OffloadReflinkDebug::Avoided;
-                copy_stream(source, dest, nofollow, context)
+                copy_stream(source, dest, nofollow, context, interrupt)
             } else {
                 let mut src_file = open_source(source, nofollow)
                     .map_err(|e| CpError::SourceOpenError(e, context.to_owned()))?;
@@ -411,13 +435,19 @@ pub(crate) fn copy_on_write(
                     copy_debug = debug;
                 }
 
-                clone(&mut src_file, dest, CloneFallback::FSCopy, context)
+                clone(
+                    &mut src_file,
+                    dest,
+                    CloneFallback::FSCopy,
+                    context,
+                    interrupt,
+                )
             }
         }
         (ReflinkMode::Auto, SparseMode::Auto) => {
             if source_is_stream {
                 copy_debug.offload = OffloadReflinkDebug::Unsupported;
-                copy_stream(source, dest, nofollow, context)
+                copy_stream(source, dest, nofollow, context, interrupt)
             } else {
                 let mut src_file = open_source(source, nofollow)
                     .map_err(|e| CpError::SourceOpenError(e, context.to_owned()))?;
@@ -428,15 +458,11 @@ pub(crate) fn copy_on_write(
                     copy_method = method;
                 }
 
-                match copy_method {
-                    CopyMethod::SparseCopyWithoutHole => clone(
-                        &mut src_file,
-                        dest,
-                        CloneFallback::SparseCopyWithoutHole,
-                        context,
-                    ),
-                    _ => clone(&mut src_file, dest, CloneFallback::FSCopy, context),
-                }
+                let fallback = match copy_method {
+                    CopyMethod::SparseCopyWithoutHole => CloneFallback::SparseCopyWithoutHole,
+                    _ => CloneFallback::FSCopy,
+                };
+                clone(&mut src_file, dest, fallback, context, interrupt)
             }
         }
 
@@ -446,7 +472,13 @@ pub(crate) fn copy_on_write(
 
             let mut src_file = open_source(source, nofollow)
                 .map_err(|e| CpError::SourceOpenError(e, context.to_owned()))?;
-            clone(&mut src_file, dest, CloneFallback::Error, context)
+            clone(
+                &mut src_file,
+                dest,
+                CloneFallback::Error,
+                context,
+                interrupt,
+            )
         }
         (ReflinkMode::Always, _) => {
             return Err(translate!("cp-error-reflink-always-sparse-auto").into());
@@ -658,4 +690,31 @@ fn handle_reflink_never_sparse_always(
     }
 
     Ok((copy_debug, copy_method))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{File, sparse_copy_fd, sparse_copy_without_hole_fd};
+    use crate::Interrupt;
+    use std::fs;
+
+    #[test]
+    fn test_sparse_copies_stop_once_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, target) = (dir.path().join("source"), dir.path().join("target"));
+        fs::write(&source, "data").unwrap();
+        for (flag, copied) in [(false, "data"), (true, "\0\0\0\0")] {
+            let interrupt = Interrupt::new(std::sync::Arc::new(flag.into()));
+            let src_file = File::open(&source).unwrap();
+            let dest = File::create(&target).unwrap();
+            let result = sparse_copy_without_hole_fd(&src_file, &dest, "", &interrupt);
+            assert_eq!(result.is_err(), flag);
+            assert_eq!(fs::read_to_string(&target).unwrap(), copied);
+            let mut src_file = File::open(&source).unwrap();
+            let dest = File::create(&target).unwrap();
+            let result = sparse_copy_fd(&mut src_file, &dest, "", &interrupt);
+            assert_eq!(result.is_err(), flag);
+            assert_eq!(fs::read_to_string(&target).unwrap(), copied);
+        }
+    }
 }

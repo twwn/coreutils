@@ -18,6 +18,11 @@ impl Interrupt {
         Self(Some(flag))
     }
 
+    /// Whether there is a flag at all, so that a program can use faster code.
+    pub fn has_flag(&self) -> bool {
+        self.0.is_some()
+    }
+
     pub fn is_set(&self) -> bool {
         self.0
             .as_ref()
@@ -25,7 +30,8 @@ impl Interrupt {
     }
 
     /// Returns an error once the flag is set, for code that returns
-    /// [`std::io::Result`].
+    /// [`std::io::Result`]. Not for use inside a reader or writer, as std tries
+    /// those again after [`std::io::ErrorKind::Interrupted`].
     pub fn check(&self) -> std::io::Result<()> {
         if self.is_set() {
             return Err(std::io::ErrorKind::Interrupted.into());

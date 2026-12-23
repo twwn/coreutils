@@ -86,6 +86,7 @@ idents
 infile
 iflag
 iflags
+interruptible
 kibi
 kibibytes
 langinfo

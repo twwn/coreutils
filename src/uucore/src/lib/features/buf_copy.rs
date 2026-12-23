@@ -27,6 +27,33 @@ pub fn copy_fast(
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub use std::io::copy as copy_fast;
 
+/// Like [`copy_fast`], but fails once `interrupt` is set. What was copied by
+/// then stays.
+#[cfg(unix)]
+pub fn copy_interruptible(
+    src: &mut std::fs::File,
+    dest: &mut std::fs::File,
+    interrupt: &crate::interrupt::Interrupt,
+) -> std::io::Result<()> {
+    /// How much to copy between two looks at the flag
+    const STEP: u64 = 4 * 1024 * 1024;
+
+    if !interrupt.has_flag() {
+        copy_fast(src, dest)?;
+        return Ok(());
+    }
+    loop {
+        interrupt.check()?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let copied = crate::pipes::send_n_bytes(&*src, &*dest, STEP)?;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let copied = std::io::copy(&mut std::io::Read::take(&mut *src, STEP), dest)?;
+        if copied < STEP {
+            return Ok(());
+        }
+    }
+}
+
 #[cfg(test)]
 #[cfg(any(target_os = "linux", target_os = "android"))] // copy_fast is io::copy on other platforms. nothing to test.
 mod tests {
@@ -70,5 +97,59 @@ mod tests {
         dest_file.read_to_end(&mut buf).unwrap();
 
         assert_eq!(buf, data);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod interrupt_tests {
+    use super::copy_interruptible;
+    use crate::interrupt::Interrupt;
+    use std::fs::{File, read, write};
+    use std::io::Write;
+    use std::os::fd::OwnedFd;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    #[test]
+    fn test_copy_interruptible() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, target) = (dir.path().join("source"), dir.path().join("target"));
+        // More than two steps, and not a multiple of one
+        let data: Vec<u8> = (0..9_000_000_u32).map(|i| (i % 251) as u8).collect();
+        write(&source, &data).unwrap();
+        let copy = |interrupt| {
+            let mut dest = File::create(&target).unwrap();
+            copy_interruptible(&mut File::open(&source).unwrap(), &mut dest, &interrupt)
+        };
+        for interrupt in [Interrupt::default(), Interrupt::new(Arc::default())] {
+            copy(interrupt).unwrap();
+            assert!(read(&target).unwrap() == data);
+        }
+        assert!(copy(Interrupt::new(Arc::new(true.into()))).is_err());
+        assert!(read(&target).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_copy_interruptible_stops_midway() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let interrupt = Interrupt::new(Arc::clone(&flag));
+        let writing = thread::spawn(move || {
+            let step = vec![1; 4 * 1024 * 1024];
+            writer.write_all(&step).unwrap();
+            flag.store(true, Ordering::Relaxed);
+            // The copy may have looked at the flag just before it was set, and
+            // then takes one more step.
+            let _ = writer.write_all(&step);
+        });
+        let mut source = File::from(OwnedFd::from(reader));
+        let mut dest = File::create(&target).unwrap();
+        assert!(copy_interruptible(&mut source, &mut dest, &interrupt).is_err());
+        drop(source);
+        writing.join().unwrap();
+        assert!(!read(&target).unwrap().is_empty());
     }
 }

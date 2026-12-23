@@ -19,11 +19,12 @@ use uucore::translate;
 use uucore::mode::get_umask;
 
 use crate::{
-    CopyDebug, CopyResult, CpError, OffloadReflinkDebug, ReflinkMode, SparseDebug, SparseMode,
-    is_stream,
+    CopyDebug, CopyResult, CpError, Interrupt, OffloadReflinkDebug, ReflinkMode, SparseDebug,
+    SparseMode, is_stream,
 };
 
 /// Copies `source` to `dest` using copy-on-write if possible.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn copy_on_write(
     source: &Path,
     dest: &Path,
@@ -32,6 +33,7 @@ pub(crate) fn copy_on_write(
     context: &str,
     source_is_stream: bool,
     nofollow: bool,
+    interrupt: &Interrupt,
 ) -> CopyResult<CopyDebug> {
     if sparse_mode != SparseMode::Auto {
         return Err(translate!("cp-error-sparse-not-supported").into());
@@ -135,7 +137,7 @@ pub(crate) fn copy_on_write(
                     .map_err(|e| CpError::IoErrContext(e, context.to_owned()))?;
             }
 
-            buf_copy::copy_fast(&mut src_file, &mut dst_file)
+            buf_copy::copy_interruptible(&mut src_file, &mut dst_file, interrupt)
                 .map_err(|_| std::io::Error::from(std::io::ErrorKind::Other))
                 .map_err(|e| CpError::IoErrContext(e, context.to_owned()))?;
         } else {
@@ -147,7 +149,7 @@ pub(crate) fn copy_on_write(
                     translate!("cp-error-cannot-create-regular-file", "path" => dest.quote()),
                 )
             })?;
-            std::io::copy(&mut src_file, &mut dst_file)
+            buf_copy::copy_interruptible(&mut src_file, &mut dst_file, interrupt)
                 .map_err(|e| CpError::IoErrContext(e, context.to_owned()))?;
         }
     }

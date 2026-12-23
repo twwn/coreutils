@@ -13,11 +13,12 @@ use uucore::safe_copy::{create_dest_restrictive, open_source};
 use uucore::translate;
 
 use crate::{
-    CopyDebug, CopyResult, CpError, OffloadReflinkDebug, ReflinkMode, SparseDebug, SparseMode,
-    is_stream,
+    CopyDebug, CopyResult, CpError, Interrupt, OffloadReflinkDebug, ReflinkMode, SparseDebug,
+    SparseMode, is_stream,
 };
 
 /// Copies `source` to `dest` for systems without copy-on-write
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn copy_on_write(
     source: &Path,
     dest: &Path,
@@ -26,6 +27,7 @@ pub(crate) fn copy_on_write(
     context: &str,
     source_is_stream: bool,
     nofollow: bool,
+    interrupt: &Interrupt,
 ) -> CopyResult<CopyDebug> {
     if reflink_mode != ReflinkMode::Never {
         return Err(translate!("cp-error-reflink-not-supported")
@@ -59,7 +61,7 @@ pub(crate) fn copy_on_write(
             dst_file.set_len(0)?;
         }
 
-        buf_copy::copy_fast(&mut src_file, &mut dst_file)
+        buf_copy::copy_interruptible(&mut src_file, &mut dst_file, interrupt)
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::Other))
             .map_err(|e| CpError::IoErrContext(e, context.to_owned()))?;
 
@@ -78,7 +80,7 @@ pub(crate) fn copy_on_write(
             translate!("cp-error-cannot-create-regular-file", "path" => dest.quote()),
         )
     })?;
-    std::io::copy(&mut src_file, &mut dst_file)
+    buf_copy::copy_interruptible(&mut src_file, &mut dst_file, interrupt)
         .map_err(|e| CpError::IoErrContext(e, context.to_owned()))?;
 
     Ok(copy_debug)

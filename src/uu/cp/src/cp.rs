@@ -387,8 +387,8 @@ pub struct Options {
     pub set_selinux_context: bool,
     // --context
     pub context: Option<String>,
-    /// Lets a caller stop [`copy`] before the next file. The files copied by
-    /// then stay, as when Ctrl+C ends the `cp` program.
+    /// Lets a caller stop [`copy`] before the next file and, on Unix, inside a
+    /// regular file. What was copied by then stays, as when Ctrl+C ends the `cp` program.
     pub interrupt: Interrupt,
 }
 
@@ -1536,7 +1536,11 @@ pub fn copy(sources: &[PathBuf], target: &Path, options: &Options) -> CopyResult
     let mut created_parent_dirs: HashSet<PathBuf> = HashSet::new();
 
     let progress_bar = if options.progress_bar {
-        let pb = ProgressBar::new(disk_usage(sources, options.recursive)?)
+        let total = disk_usage(sources, options);
+        if options.interrupt.is_set() {
+            return Err(CpError::Interrupted);
+        }
+        let pb = ProgressBar::new(total?)
             .with_style(
                 ProgressStyle::with_template(
                     "{msg}: [{elapsed_precise}] {wide_bar} {bytes:>7}/{total_bytes:7}",
@@ -1606,8 +1610,8 @@ pub fn copy(sources: &[PathBuf], target: &Path, options: &Options) -> CopyResult
                 &mut copied_files,
                 &mut created_parent_dirs,
             ) {
-                if matches!(error, CpError::Interrupted) {
-                    return Err(error);
+                if options.interrupt.is_set() {
+                    return Err(CpError::Interrupted);
                 }
                 show_error_if_needed(&error);
                 if !matches!(error, CpError::Skipped(false)) {
@@ -3245,6 +3249,8 @@ fn copy_helper(
             is_stream(source_metadata),
             #[cfg(unix)]
             nofollow,
+            #[cfg(unix)]
+            &options.interrupt,
         )?;
 
         if options.debug {
@@ -3356,13 +3362,13 @@ pub fn localize_to_target(root: &Path, source: &Path, target: &Path) -> CopyResu
 /// This function is much like the `du` utility, by recursively getting the sizes of files in directories.
 /// Files are not deduplicated when appearing in multiple sources. If `recursive` is set to `false`, the
 /// directories in `paths` will be ignored.
-fn disk_usage(paths: &[PathBuf], recursive: bool) -> io::Result<u64> {
+fn disk_usage(paths: &[PathBuf], options: &Options) -> io::Result<u64> {
     let mut total = 0;
     for p in paths {
         let md = fs::metadata(p)?;
         if md.file_type().is_dir() {
-            if recursive {
-                total += disk_usage_directory(p)?;
+            if options.recursive {
+                total += disk_usage_directory(p, &options.interrupt)?;
             }
         } else {
             total += md.len();
@@ -3372,13 +3378,14 @@ fn disk_usage(paths: &[PathBuf], recursive: bool) -> io::Result<u64> {
 }
 
 /// A helper for `disk_usage` specialized for directories.
-fn disk_usage_directory(p: &Path) -> io::Result<u64> {
+fn disk_usage_directory(p: &Path, interrupt: &Interrupt) -> io::Result<u64> {
     let mut total = 0;
 
     for entry in fs::read_dir(p)? {
+        interrupt.check()?;
         let entry = entry?;
         if entry.file_type()?.is_dir() {
-            total += disk_usage_directory(&entry.path())?;
+            total += disk_usage_directory(&entry.path(), interrupt)?;
         } else {
             total += entry.metadata()?.len();
         }

@@ -126,9 +126,9 @@ pub struct Options {
     /// `--no-copy` fail instead of copying when renaming fails
     pub no_copy: bool,
 
-    /// Lets a caller stop [`mv`] before the next file. A directory that was
-    /// being moved to another file system is then partly copied, with its
-    /// source still complete, as when Ctrl+C ends the `mv` program.
+    /// Lets a caller stop [`mv`] before the next file and, on Unix, inside a
+    /// regular file. What was being moved to another file system is then partly copied,
+    /// with its source still complete, as when Ctrl+C ends the `mv` program.
     pub interrupt: Interrupt,
 }
 
@@ -1159,7 +1159,9 @@ fn rename_with_fallback(
                         verbose,
                         interrupt: interrupt.clone(),
                     },
-                    |tracker, scanner| rename_file_fallback(from, to, Some(tracker), Some(scanner)),
+                    |tracker, scanner| {
+                        rename_file_fallback(from, to, interrupt, Some(tracker), Some(scanner))
+                    },
                 )
             }
             #[cfg(not(unix))]
@@ -1283,7 +1285,7 @@ fn rename_dir_fallback(
     //    If finding the total size fails for whatever reason,
     //    the progress bar wont be shown for this file / dir.
     //    (Move will probably fail due to permission error later?)
-    let total_size = display_manager.and_then(|_| get_dir_size(from).ok());
+    let total_size = display_manager.and_then(|_| get_dir_size(from, interrupt).ok());
 
     let progress_bar = match (display_manager, total_size) {
         (Some(display_manager), Some(total_size)) => {
@@ -1389,7 +1391,7 @@ fn create_dir_fail_closed(path: &Path) -> io::Result<()> {
     })
 }
 
-fn get_dir_size(path: &Path) -> io::Result<u64> {
+fn get_dir_size(path: &Path, interrupt: &Interrupt) -> io::Result<u64> {
     let metadata = path.symlink_metadata()?;
 
     if !metadata.is_dir() {
@@ -1399,9 +1401,10 @@ fn get_dir_size(path: &Path) -> io::Result<u64> {
     let mut size = 0;
     for entry in fs::read_dir(path)? {
         let entry = entry?;
+        interrupt.check()?;
         size += entry.metadata()?.len();
         if entry.file_type()?.is_dir() {
-            size += get_dir_size(&entry.path())?;
+            size += get_dir_size(&entry.path(), interrupt)?;
         }
     }
     Ok(size)
@@ -1495,6 +1498,7 @@ fn copy_dir_contents_recursive(
                     &to_path,
                     hardlink_tracker,
                     hardlink_scanner,
+                    interrupt,
                 )?;
             }
             #[cfg(not(unix))]
@@ -1539,6 +1543,7 @@ fn copy_dir_contents_recursive(
                     &to_path,
                     hardlink_tracker,
                     hardlink_scanner,
+                    interrupt,
                 )?;
             }
             #[cfg(not(unix))]
@@ -1649,6 +1654,7 @@ fn copy_file_with_hardlinks_helper(
     to: &Path,
     hardlink_tracker: &mut HardlinkTracker,
     hardlink_scanner: &HardlinkGroupScanner,
+    interrupt: &Interrupt,
 ) -> io::Result<()> {
     // Check if this file should be a hardlink to an already-copied file
     use crate::hardlink::HardlinkOptions;
@@ -1673,7 +1679,7 @@ fn copy_file_with_hardlinks_helper(
         #[cfg(not(target_os = "redox"))]
         preserve_times_by_path(&from.symlink_metadata()?, to);
     } else {
-        copy_regular_file(from, to)?;
+        copy_regular_file(from, to, interrupt)?;
     }
 
     Ok(())
@@ -1685,18 +1691,18 @@ fn copy_file_with_hardlinks_helper(
 /// xattr, and chmod so a concurrent path-swap can't redirect any step to a
 /// different inode.
 #[cfg(unix)]
-fn copy_regular_file(from: &Path, to: &Path) -> io::Result<()> {
+fn copy_regular_file(from: &Path, to: &Path, interrupt: &Interrupt) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     use uucore::safe_copy::{create_dest_restrictive, open_source};
 
-    let src_file = open_source(from, /* nofollow */ true)?;
+    let mut src_file = open_source(from, /* nofollow */ true)?;
     let src_meta = src_file.metadata()?;
     if !src_meta.is_file() {
         // Reading a device could never end.
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut dst_file = create_dest_restrictive(to, /* nofollow */ true)?;
-    uucore::buf_copy::copy_fast(&mut &src_file, &mut dst_file)?;
+    uucore::buf_copy::copy_interruptible(&mut src_file, &mut dst_file, interrupt)?;
 
     #[cfg(any(
         target_os = "freebsd",
@@ -1721,9 +1727,13 @@ fn copy_regular_file(from: &Path, to: &Path) -> io::Result<()> {
 fn rename_file_fallback(
     from: &Path,
     to: &Path,
+    #[cfg(unix)] interrupt: &Interrupt,
     #[cfg(unix)] hardlink_tracker: Option<&mut HardlinkTracker>,
     #[cfg(unix)] hardlink_scanner: Option<&HardlinkGroupScanner>,
 ) -> io::Result<()> {
+    #[cfg(unix)]
+    interrupt.check()?;
+
     // Remove existing target file if it exists
     if to.is_symlink() {
         fs::remove_file(to).map_err(|err| {
@@ -1753,7 +1763,7 @@ fn rename_file_fallback(
     }
 
     #[cfg(unix)]
-    copy_regular_file(from, to)
+    copy_regular_file(from, to, interrupt)
         .map_err(|err| io::Error::new(err.kind(), translate!("mv-error-permission-denied")))?;
 
     #[cfg(not(unix))]
@@ -2050,5 +2060,18 @@ mod tests {
         assert!(result.is_err());
         assert!(source.join("file").exists());
         assert!(is_empty_dir(&target));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_file_fallback_keeps_target_once_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, target) = (dir.path().join("source"), dir.path().join("target"));
+        fs::write(&source, "new").unwrap();
+        fs::write(&target, "old").unwrap();
+        let result = rename_file_fallback(&source, &target, &interrupted(), None, None);
+        assert!(result.is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"new");
+        assert_eq!(fs::read(&target).unwrap(), b"old");
     }
 }

@@ -81,6 +81,7 @@ cp-error-cannot-make-both-links = impossible de créer à la fois des liens phys
 cp-error-invalid-argument = argument invalide { $arg } pour '{ $option }'
 cp-error-option-not-implemented = Option '{ $option }' pas encore implémentée.
 cp-error-not-all-files-copied = Tous les fichiers n'ont pas été copiés
+cp-error-interrupted = interrompu
 cp-error-reflink-always-sparse-auto = `--reflink=always` ne peut être utilisé qu'avec --sparse=auto
 cp-error-file-exists = { $path } : Le fichier existe
 cp-error-invalid-backup-argument = --backup est mutuellement exclusif avec -n ou --update=none-fail

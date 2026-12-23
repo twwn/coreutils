@@ -296,6 +296,9 @@ fn copy_direntry(
             false,
         )
     {
+        if options.interrupt.is_set() {
+            return Err(CpError::Interrupted);
+        }
         // A file left alone by --no-clobber, --update=none or a declined prompt
         // does not stop the traversal; only a declined prompt is a failure.
         if let CpError::Skipped(exit_with_error) = err {
@@ -461,6 +464,9 @@ pub(crate) fn copy_directory(
             .follow_links(options.dereference)
             .into_iter();
         while let Some(direntry_result) = walker.next() {
+            if options.interrupt.is_set() {
+                return Err(CpError::Interrupted);
+            }
             match direntry_result {
                 Ok(direntry) => {
                     let direntry_type = direntry.file_type();
@@ -712,6 +718,69 @@ fn build_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn test_copy_direntry_reports_interrupted_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, target) = (dir.path().join("source"), dir.path().join("target"));
+        std::os::unix::fs::symlink("new", &source).unwrap();
+        std::os::unix::fs::symlink("old", &target).unwrap();
+        let entry = Entry {
+            source_absolute: source.clone(),
+            source_relative: source,
+            local_to_target: target.clone(),
+        };
+        let options = Options {
+            dereference: false,
+            interrupt: crate::Interrupt::new(std::sync::Arc::new(true.into())),
+            ..Options::default()
+        };
+        // Other errors of a symlink are ignored here.
+        let result = copy_direntry(
+            None,
+            &entry,
+            true,
+            false,
+            &options,
+            &mut HashSet::new(),
+            true,
+            &HashSet::new(),
+            &mut HashMap::new(),
+            &mut HashSet::new(),
+        );
+        assert!(matches!(result, Err(CpError::Interrupted)));
+        assert_eq!(fs::read_link(&target).unwrap(), Path::new("old"));
+    }
+
+    // `std::env::temp_dir` aborts under WASI.
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn test_copy_directory_stops_once_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("file"), "data").unwrap();
+        let target = dir.path().join("target");
+        let options = Options {
+            recursive: true,
+            interrupt: crate::Interrupt::new(std::sync::Arc::new(true.into())),
+            ..Options::default()
+        };
+        let result = copy_directory(
+            None,
+            &source,
+            &target,
+            &options,
+            &mut HashSet::new(),
+            &HashSet::new(),
+            &mut HashMap::new(),
+            &mut HashSet::new(),
+            true,
+        );
+        assert!(matches!(result, Err(CpError::Interrupted)));
+        assert!(!target.exists());
+    }
 
     #[test]
     fn test_local_to_root_parent_without_parent_is_relative() {

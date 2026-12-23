@@ -8,6 +8,7 @@
 pub mod clap_localization;
 pub mod display;
 pub mod error;
+pub mod interrupt;
 pub mod io;
 pub mod line_ending;
 pub mod locale;

@@ -44,8 +44,8 @@ use uucore::fs::{
 };
 use uucore::{backup_control, update_control};
 // These are exposed for projects (e.g. nushell) that want to create an `Options` value, which
-// requires these enum.
-pub use uucore::{backup_control::BackupMode, update_control::UpdateMode};
+// requires these types.
+pub use uucore::{backup_control::BackupMode, interrupt::Interrupt, update_control::UpdateMode};
 use uucore::{
     format_usage, parser::shortcut_value_parser::ShortcutValueParser, prompt_yes, show_error,
     show_warning,
@@ -108,6 +108,10 @@ pub enum CpError {
     /// `exit with error` is used to determine which exit code should be returned.
     #[error("Skipped copying file (exit with error = {0})")]
     Skipped(bool),
+
+    /// [`Options::interrupt`] was set.
+    #[error("{}", translate!("cp-error-interrupted"))]
+    Interrupted,
 
     /// Invalid argument error
     #[error("{0}")]
@@ -383,6 +387,9 @@ pub struct Options {
     pub set_selinux_context: bool,
     // --context
     pub context: Option<String>,
+    /// Lets a caller stop [`copy`] before the next file. The files copied by
+    /// then stay, as when Ctrl+C ends the `cp` program.
+    pub interrupt: Interrupt,
 }
 
 impl Default for Options {
@@ -411,6 +418,7 @@ impl Default for Options {
             progress_bar: false,
             set_selinux_context: false,
             context: None,
+            interrupt: Interrupt::default(),
         }
     }
 }
@@ -1347,6 +1355,7 @@ impl Options {
             progress_bar: matches.get_flag(options::PROGRESS_BAR),
             set_selinux_context,
             context,
+            interrupt: Interrupt::default(),
         };
 
         Ok(options)
@@ -1545,6 +1554,9 @@ pub fn copy(sources: &[PathBuf], target: &Path, options: &Options) -> CopyResult
     };
 
     for source in sources {
+        if options.interrupt.is_set() {
+            return Err(CpError::Interrupted);
+        }
         let normalized_source = normalize_path(source);
         if options.backup == BackupMode::None && !seen_sources.insert(normalized_source) {
             let file_type = if source.symlink_metadata()?.file_type().is_dir() {
@@ -1594,6 +1606,9 @@ pub fn copy(sources: &[PathBuf], target: &Path, options: &Options) -> CopyResult
                 &mut copied_files,
                 &mut created_parent_dirs,
             ) {
+                if matches!(error, CpError::Interrupted) {
+                    return Err(error);
+                }
                 show_error_if_needed(&error);
                 if !matches!(error, CpError::Skipped(false)) {
                     non_fatal_errors = true;
@@ -2333,6 +2348,10 @@ fn handle_existing_dest(
     if options.update != UpdateMode::IfOlder {
         options.overwrite.verify(dest, options.debug)?;
     }
+    // Before the backup, which replaces an older one.
+    if options.interrupt.is_set() {
+        return Err(CpError::Interrupted);
+    }
 
     let mut is_dest_removed = false;
     let backup_path = backup_control::get_backup_path(options.backup, dest, &options.backup_suffix);
@@ -2420,6 +2439,10 @@ fn delete_dest_if_needed_and_allowed(
 }
 
 fn delete_path(path: &Path, options: &Options) -> CopyResult<()> {
+    if options.interrupt.is_set() {
+        return Err(CpError::Interrupted);
+    }
+
     // Windows requires clearing readonly attribute before deletion when using --force
     #[cfg(windows)]
     if options.force()
@@ -3207,6 +3230,11 @@ fn copy_helper(
         // applying O_NOFOLLOW here only with `-P`.
         #[cfg(unix)]
         let nofollow = !options.dereference(source_in_command_line);
+        // Before the target is opened, which empties it. A prompt may have
+        // waited since the last check.
+        if options.interrupt.is_set() {
+            return Err(CpError::Interrupted);
+        }
         let copy_debug = copy_on_write(
             source,
             dest,
@@ -3364,6 +3392,96 @@ mod tests {
 
     use crate::{Attributes, Preserve, aligned_ancestors, localize_to_target};
     use std::path::Path;
+
+    // `std::env::temp_dir` aborts under WASI.
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn test_copy_stops_once_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, "data").unwrap();
+        let target = dir.path().join("target");
+        let options = crate::Options {
+            // No later step of this mode looks at the flag.
+            copy_mode: crate::CopyMode::Link,
+            interrupt: crate::Interrupt::new(std::sync::Arc::new(true.into())),
+            ..crate::Options::default()
+        };
+        let result = crate::copy(&[source], &target, &options);
+        assert!(matches!(result, Err(crate::CpError::Interrupted)));
+        assert!(!target.exists());
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn test_copy_stops_inside_a_directory() {
+        use std::time::{Duration, Instant};
+        const FILES: usize = 2000;
+        let dir = tempfile::tempdir().unwrap();
+        let (source, target) = (dir.path().join("source"), dir.path().join("target"));
+        std::fs::create_dir(&source).unwrap();
+        for i in 0..FILES {
+            std::fs::write(source.join(i.to_string()), "data").unwrap();
+        }
+        let copied = || std::fs::read_dir(&target).map_or(0, Iterator::count);
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let options = crate::Options {
+            recursive: true,
+            interrupt: crate::Interrupt::new(std::sync::Arc::clone(&flag)),
+            ..crate::Options::default()
+        };
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let start = Instant::now();
+                while copied() == 0 && start.elapsed() < Duration::from_secs(10) {
+                    std::thread::yield_now();
+                }
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            crate::copy(&[source], &target, &options)
+        });
+        assert!(matches!(result, Err(crate::CpError::Interrupted)));
+        assert!(copied() < FILES);
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn test_copy_file_keeps_target_once_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let [source, target, new] = ["source", "target", "new"].map(|n| dir.path().join(n));
+        std::fs::write(&source, "new").unwrap();
+        std::fs::write(&target, "old").unwrap();
+        for mode in [
+            crate::ClobberMode::Standard,
+            crate::ClobberMode::RemoveDestination,
+        ] {
+            let options = crate::Options {
+                interrupt: crate::Interrupt::new(std::sync::Arc::new(true.into())),
+                overwrite: crate::OverwriteMode::Clobber(mode),
+                backup: crate::BackupMode::Simple,
+                backup_suffix: "~".into(),
+                ..crate::Options::default()
+            };
+            for dest in [&target, &new] {
+                let result = crate::copy_file(
+                    None,
+                    &source,
+                    dest,
+                    &options,
+                    &mut std::collections::HashSet::default(),
+                    &std::collections::HashSet::default(),
+                    &mut std::collections::HashMap::default(),
+                    &mut std::collections::HashSet::default(),
+                    true,
+                );
+                assert!(matches!(result, Err(crate::CpError::Interrupted)));
+            }
+            assert!(crate::delete_path(&target, &options).is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"old");
+            assert!(!dir.path().join("target~").exists());
+            assert!(!new.exists());
+        }
+    }
 
     #[test]
     fn test_cp_localize_to_target() {

@@ -81,6 +81,7 @@ cp-error-cannot-make-both-links = cannot make both hard and symbolic links
 cp-error-invalid-argument = invalid argument { $arg } for '{ $option }'
 cp-error-option-not-implemented = Option '{ $option }' not yet implemented.
 cp-error-not-all-files-copied = Not all files were copied
+cp-error-interrupted = interrupted
 cp-error-reflink-always-sparse-auto = `--reflink=always` can be used only with --sparse=auto
 cp-error-file-exists = { $path }: File exists
 cp-error-invalid-backup-argument = --backup is mutually exclusive with -n or --update=none-fail

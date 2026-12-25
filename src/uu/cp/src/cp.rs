@@ -1126,7 +1126,7 @@ fn resolve_dereference(
 }
 
 impl Options {
-    /// Fails once the caller has set [`Options::cancel`]. Only called where a stop
+    /// Fails once the caller has set `Options::cancel`. Only called where a stop
     /// is safe: not between removing an old target and writing the new one.
     #[cfg_attr(not(feature = "embedded"), allow(clippy::unnecessary_wraps))]
     fn check_cancelled(&self) -> CopyResult<()> {

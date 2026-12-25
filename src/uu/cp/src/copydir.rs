@@ -296,9 +296,7 @@ fn copy_direntry(
             false,
         )
     {
-        if options.interrupt.is_set() {
-            return Err(CpError::Interrupted);
-        }
+        options.check_stopped(&err)?;
         // A file left alone by --no-clobber, --update=none or a declined prompt
         // does not stop the traversal; only a declined prompt is a failure.
         if let CpError::Skipped(exit_with_error) = err {

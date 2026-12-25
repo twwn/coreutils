@@ -62,7 +62,12 @@ pub(crate) fn copy_on_write(
         }
 
         buf_copy::copy_interruptible(&mut src_file, &mut dst_file, interrupt)
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::Other))
+            .map_err(|e| {
+                if Interrupt::caused(&e) {
+                    return e;
+                }
+                std::io::ErrorKind::Other.into()
+            })
             .map_err(|e| CpError::IoErrContext(e, context.to_owned()))?;
 
         return Ok(copy_debug);

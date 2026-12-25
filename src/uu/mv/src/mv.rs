@@ -526,7 +526,7 @@ fn handle_two_paths(source: &Path, target: &Path, opts: &Options) -> UResult<()>
         rename(source, target, opts, None, None, None).map_err(|e| -> Box<dyn UError> {
             // OS errors get the same "cannot move" context as GNU; our own
             // messages (e.g. "not replacing") are already complete.
-            if e.raw_os_error().is_some() {
+            if e.raw_os_error().is_some() || Interrupt::caused(&e) {
                 cannot_move_error(e, source, target)
             } else {
                 USimpleError::new(1, format!("{e}"))
@@ -655,8 +655,9 @@ pub fn mv(files: &[OsString], opts: &Options) -> UResult<()> {
         return Err(MvError::Interrupted.into());
     }
     let paths = parse_paths(files, opts);
-    let interrupted_or = |error| {
-        if opts.interrupt.is_set() {
+    // A prompt counts as declined then, and that error has no message.
+    let interrupted_or = |error: Box<dyn UError>| {
+        if opts.interrupt.is_set() && error.to_string().is_empty() {
             return MvError::Interrupted.into();
         }
         error
@@ -764,7 +765,9 @@ fn exchange_two_paths(from: &Path, to: &Path, opts: &Options) -> UResult<()> {
         }
     }
 
-    opts.interrupt.check()?;
+    if opts.interrupt.is_set() {
+        return Err(MvError::Interrupted.into());
+    }
     renameat_with(CWD, from, CWD, to, RenameFlags::EXCHANGE)
         .map_err(io::Error::from)
         .map_err_context(
@@ -867,8 +870,14 @@ fn move_files_into_dir(files: &[PathBuf], target_dir: &Path, options: &Options) 
             hardlink_params.0,
             hardlink_params.1,
         ) {
-            Err(_) if options.interrupt.is_set() => return Err(MvError::Interrupted.into()),
-            Err(e) if e.to_string().is_empty() => set_exit_code(1),
+            // Any other error is reported: part of the source may be gone.
+            Err(e) if Interrupt::caused(&e) => return Err(MvError::Interrupted.into()),
+            Err(e) if e.to_string().is_empty() => {
+                if options.interrupt.is_set() {
+                    return Err(MvError::Interrupted.into());
+                }
+                set_exit_code(1);
+            }
             Err(e) => {
                 let e = cannot_move_error(e, sourcepath, &targetpath);
                 if let Some(ref pb) = display_manager {
@@ -1073,6 +1082,9 @@ fn is_fifo(_filetype: fs::FileType) -> bool {
 /// Add GNU's "cannot move" (or "cannot overwrite" for a non-empty
 /// directory) context to an error from `rename`.
 fn cannot_move_error(e: io::Error, source: &Path, target: &Path) -> Box<dyn UError> {
+    if Interrupt::caused(&e) {
+        return MvError::Interrupted.into();
+    }
     let message = if is_directory_not_empty_error(&e) {
         translate!(
             "mv-error-cannot-overwrite-non-empty-directory",
@@ -2035,6 +2047,61 @@ mod tests {
             assert_eq!(count(&source), FILES);
             assert!(count(&target) < FILES);
         }
+    }
+
+    #[test]
+    fn test_only_a_stop_counts_as_interrupted() {
+        let message = |e| cannot_move_error(e, Path::new("a"), Path::new("b")).to_string();
+        let interrupted = interrupted().check().unwrap_err();
+        assert_eq!(message(interrupted), MvError::Interrupted.to_string());
+        let full = message(io::ErrorKind::StorageFull.into());
+        assert_ne!(full, MvError::Interrupted.to_string());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_mv_reports_a_source_it_cannot_remove_once_interrupted() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const FILES: usize = 2000;
+        let count = |path: &Path| fs::read_dir(path).map_or(0, Iterator::count);
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let other_fs = tempfile::tempdir_in("/dev/shm/").unwrap();
+        let [source, target] = [dir.path(), other_fs.path()].map(|path| path.join("source"));
+        fs::create_dir(&source).unwrap();
+        for i in 0..FILES {
+            fs::write(source.join(i.to_string()), "data").unwrap();
+        }
+        // Most file systems list it last, so mv has removed files by then.
+        fs::create_dir_all(source.join("locked/folder")).unwrap();
+        let set_mode = |path: &Path, mode| {
+            fs::set_permissions(path.join("locked"), fs::Permissions::from_mode(mode))
+        };
+        set_mode(&source, 0o500).unwrap();
+        let entries = count(&source);
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let done = AtomicBool::new(false);
+        let options = Options {
+            interrupt: Interrupt::new(std::sync::Arc::clone(&flag)),
+            ..Options::default()
+        };
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while count(&source) == entries && !done.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+                flag.store(true, Ordering::Relaxed);
+            });
+            let result = mv(&[source.clone().into(), target.clone().into()], &options);
+            done.store(true, Ordering::Relaxed);
+            result
+        });
+        // Root can remove it
+        if let Err(error) = result {
+            assert_ne!(error.to_string(), MvError::Interrupted.to_string());
+            set_mode(&source, 0o700).unwrap();
+        }
+        set_mode(&target, 0o700).unwrap();
     }
 
     #[test]

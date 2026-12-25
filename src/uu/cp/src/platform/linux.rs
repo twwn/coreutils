@@ -153,6 +153,15 @@ fn check_sparse_detection(src_file: &File) -> io::Result<bool> {
     Ok(blocks < size / 512)
 }
 
+/// Fails once `interrupt` is set. The sparse copies set the full size of `dest`
+/// in advance, so this cuts it to the `copied` bytes. It would look complete
+/// otherwise.
+fn check_sparse(interrupt: &Interrupt, dest: &File, copied: u64) -> io::Result<()> {
+    interrupt
+        .check()
+        .or_else(|error| dest.set_len(copied).and(Err(error)))
+}
+
 /// Optimized [`sparse_copy_fd`] doesn't create holes for large sequences of zeros in non `sparse_files`
 /// Used when `--sparse=auto`
 fn sparse_copy_without_hole_fd(
@@ -180,7 +189,7 @@ fn sparse_copy_without_hole_fd(
         let len = hole - current_offset;
         // Read and write data in chunks of `step` while reusing the same buffer
         for i in (0..len).step_by(step) {
-            interrupt.check().map_err(ctx_err)?;
+            check_sparse(interrupt, dst_file, current_offset + i).map_err(ctx_err)?;
             // Ensure we don't read past the end of the file or the start of
             // the next hole. Take the min in u64: casting `len - i` first
             // would truncate extents of 4 GiB and more on 32-bit targets.
@@ -220,7 +229,7 @@ fn sparse_copy_fd(
     // file extent mappings:
     // https://www.kernel.org/doc/html/latest/filesystems/fiemap.html
     while current_offset < size {
-        interrupt.check().map_err(ctx_err)?;
+        check_sparse(interrupt, dst_file, current_offset).map_err(ctx_err)?;
         let this_read = src_file.read(&mut buf).map_err(ctx_err)?;
         if this_read == 0 {
             // EOF before the size seen at fstat time (source truncated
@@ -297,7 +306,12 @@ where
     }
 
     buf_copy::copy_interruptible(&mut src_file, &mut dst_file, interrupt)
-        .map_err(|e| io::Error::other(format!("{e}")))
+        .map_err(|e| {
+            if Interrupt::caused(&e) {
+                return e;
+            }
+            io::Error::other(format!("{e}"))
+        })
         .map_err(ctx_err)?;
 
     Ok(())
@@ -703,7 +717,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (source, target) = (dir.path().join("source"), dir.path().join("target"));
         fs::write(&source, "data").unwrap();
-        for (flag, copied) in [(false, "data"), (true, "\0\0\0\0")] {
+        for (flag, copied) in [(false, "data"), (true, "")] {
             let interrupt = Interrupt::new(std::sync::Arc::new(flag.into()));
             let src_file = File::open(&source).unwrap();
             let dest = File::create(&target).unwrap();

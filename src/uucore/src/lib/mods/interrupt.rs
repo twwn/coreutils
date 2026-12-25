@@ -38,6 +38,11 @@ impl Interrupt {
         }
         Ok(())
     }
+
+    /// Whether `error` comes from [`Self::check`], and not from the system.
+    pub fn caused(error: &std::io::Error) -> bool {
+        error.kind() == std::io::ErrorKind::Interrupted && error.raw_os_error().is_none()
+    }
 }
 
 /// Two are equal when they share the flag, or when neither has one.

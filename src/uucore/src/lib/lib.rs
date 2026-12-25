@@ -39,10 +39,10 @@ mod mods; // core cross-platform modules
 pub use uucore_procs::*;
 
 // * cross-platform modules
+#[cfg(feature = "embedded")]
+pub use crate::mods::interrupt;
 pub use crate::mods::io;
-pub use crate::mods::{
-    clap_localization, display, error, interrupt, line_ending, locale, panic, posix,
-};
+pub use crate::mods::{clap_localization, display, error, line_ending, locale, panic, posix};
 
 // * feature-gated modules
 #[cfg(feature = "backup-control")]

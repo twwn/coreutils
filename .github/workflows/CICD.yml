@@ -523,7 +523,7 @@ jobs:
             # We cannot enable this everywhere as some platforms are currently broken, and
             # we cannot use `cross` as its Docker image is ancient (Ubuntu 16.04) and is
             # missing required system dependencies (e.g. recent libclang-dev).
-            CARGO_TEST_OPTIONS='--workspace'
+            CARGO_TEST_OPTIONS='--workspace --features=uu_cp/embedded'
             ;;
         esac
         outputs CARGO_TEST_OPTIONS

@@ -65,6 +65,9 @@ name = "cp_bench"
 harness = false
 
 [features]
+# For programs that call `copy` in their own process: `Options::interrupt` lets
+# them stop it. The cp program does not need it.
+embedded = ["uucore/embedded"]
 selinux = ["dep:selinux", "uucore/selinux"]
 
 [lints]

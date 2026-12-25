@@ -462,9 +462,7 @@ pub(crate) fn copy_directory(
             .follow_links(options.dereference)
             .into_iter();
         while let Some(direntry_result) = walker.next() {
-            if options.interrupt.is_set() {
-                return Err(CpError::Interrupted);
-            }
+            options.check_interrupt()?;
             match direntry_result {
                 Ok(direntry) => {
                     let direntry_type = direntry.file_type();
@@ -718,6 +716,7 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
+    #[cfg(feature = "embedded")]
     #[test]
     fn test_copy_direntry_reports_interrupted_symlink() {
         let dir = tempfile::tempdir().unwrap();
@@ -753,6 +752,7 @@ mod tests {
 
     // `std::env::temp_dir` aborts under WASI.
     #[cfg(not(target_os = "wasi"))]
+    #[cfg(feature = "embedded")]
     #[test]
     fn test_copy_directory_stops_once_interrupted() {
         let dir = tempfile::tempdir().unwrap();

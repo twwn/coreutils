@@ -45,7 +45,9 @@ use uucore::fs::{
 use uucore::{backup_control, update_control};
 // These are exposed for projects (e.g. nushell) that want to create an `Options` value, which
 // requires these types.
-pub use uucore::{backup_control::BackupMode, interrupt::Interrupt, update_control::UpdateMode};
+#[cfg(feature = "embedded")]
+pub use uucore::interrupt::Interrupt;
+pub use uucore::{backup_control::BackupMode, update_control::UpdateMode};
 use uucore::{
     format_usage, parser::shortcut_value_parser::ShortcutValueParser, prompt_yes, show_error,
     show_warning,
@@ -110,6 +112,7 @@ pub enum CpError {
     Skipped(bool),
 
     /// [`Options::interrupt`] was set.
+    #[cfg(feature = "embedded")]
     #[error("{}", translate!("cp-error-interrupted"))]
     Interrupted,
 
@@ -389,6 +392,7 @@ pub struct Options {
     pub context: Option<String>,
     /// Lets a caller stop [`copy`] before the next file. The files copied by
     /// then stay, as when Ctrl+C ends the `cp` program.
+    #[cfg(feature = "embedded")]
     pub interrupt: Interrupt,
 }
 
@@ -418,6 +422,7 @@ impl Default for Options {
             progress_bar: false,
             set_selinux_context: false,
             context: None,
+            #[cfg(feature = "embedded")]
             interrupt: Interrupt::default(),
         }
     }
@@ -1121,14 +1126,38 @@ fn resolve_dereference(
 }
 
 impl Options {
+    /// Fails once the caller has set [`Options::interrupt`].
+    #[cfg(feature = "embedded")]
+    fn check_interrupt(&self) -> CopyResult<()> {
+        if self.interrupt.is_set() {
+            return Err(CpError::Interrupted);
+        }
+        Ok(())
+    }
+
     /// Fails if `error` means that the caller stopped the copy. A prompt counts
     /// as declined then. Any other error has to be reported as always.
+    #[cfg(feature = "embedded")]
     fn check_stopped(&self, error: &CpError) -> CopyResult<()> {
         match error {
             CpError::Interrupted => Err(CpError::Interrupted),
             CpError::Skipped(_) if self.interrupt.is_set() => Err(CpError::Interrupted),
             _ => Ok(()),
         }
+    }
+
+    /// Never fails: only the `embedded` feature lets a caller stop [`copy`].
+    #[cfg(not(feature = "embedded"))]
+    #[allow(clippy::unnecessary_wraps)]
+    fn check_interrupt(&self) -> CopyResult<()> {
+        Ok(())
+    }
+
+    /// Never fails, as [`Self::check_interrupt`].
+    #[cfg(not(feature = "embedded"))]
+    #[allow(clippy::unnecessary_wraps)]
+    fn check_stopped(&self, _error: &CpError) -> CopyResult<()> {
+        Ok(())
     }
 
     #[allow(clippy::cognitive_complexity)]
@@ -1365,6 +1394,7 @@ impl Options {
             progress_bar: matches.get_flag(options::PROGRESS_BAR),
             set_selinux_context,
             context,
+            #[cfg(feature = "embedded")]
             interrupt: Interrupt::default(),
         };
 
@@ -1564,9 +1594,7 @@ pub fn copy(sources: &[PathBuf], target: &Path, options: &Options) -> CopyResult
     };
 
     for source in sources {
-        if options.interrupt.is_set() {
-            return Err(CpError::Interrupted);
-        }
+        options.check_interrupt()?;
         let normalized_source = normalize_path(source);
         if options.backup == BackupMode::None && !seen_sources.insert(normalized_source) {
             let file_type = if source.symlink_metadata()?.file_type().is_dir() {
@@ -2357,9 +2385,7 @@ fn handle_existing_dest(
         options.overwrite.verify(dest, options.debug)?;
     }
     // Before the backup, which replaces an older one.
-    if options.interrupt.is_set() {
-        return Err(CpError::Interrupted);
-    }
+    options.check_interrupt()?;
 
     let mut is_dest_removed = false;
     let backup_path = backup_control::get_backup_path(options.backup, dest, &options.backup_suffix);
@@ -2447,9 +2473,7 @@ fn delete_dest_if_needed_and_allowed(
 }
 
 fn delete_path(path: &Path, options: &Options) -> CopyResult<()> {
-    if options.interrupt.is_set() {
-        return Err(CpError::Interrupted);
-    }
+    options.check_interrupt()?;
 
     // Windows requires clearing readonly attribute before deletion when using --force
     #[cfg(windows)]
@@ -3240,9 +3264,7 @@ fn copy_helper(
         let nofollow = !options.dereference(source_in_command_line);
         // Before the target is opened, which empties it. A prompt may have
         // waited since the last check.
-        if options.interrupt.is_set() {
-            return Err(CpError::Interrupted);
-        }
+        options.check_interrupt()?;
         let copy_debug = copy_on_write(
             source,
             dest,
@@ -3401,6 +3423,7 @@ mod tests {
     use crate::{Attributes, Preserve, aligned_ancestors, localize_to_target};
     use std::path::Path;
 
+    #[cfg(feature = "embedded")]
     #[test]
     fn test_only_a_stop_counts_as_interrupted() {
         use crate::CpError;
@@ -3420,6 +3443,7 @@ mod tests {
 
     // `std::env::temp_dir` aborts under WASI.
     #[cfg(not(target_os = "wasi"))]
+    #[cfg(feature = "embedded")]
     #[test]
     fn test_copy_stops_once_interrupted() {
         let dir = tempfile::tempdir().unwrap();
@@ -3438,6 +3462,7 @@ mod tests {
     }
 
     #[cfg(not(target_os = "wasi"))]
+    #[cfg(feature = "embedded")]
     #[test]
     fn test_copy_stops_inside_a_directory() {
         use std::time::{Duration, Instant};
@@ -3470,6 +3495,7 @@ mod tests {
     }
 
     #[cfg(not(target_os = "wasi"))]
+    #[cfg(feature = "embedded")]
     #[test]
     fn test_copy_file_keeps_target_once_interrupted() {
         let dir = tempfile::tempdir().unwrap();

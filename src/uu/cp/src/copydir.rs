@@ -462,7 +462,7 @@ pub(crate) fn copy_directory(
             .follow_links(options.dereference)
             .into_iter();
         while let Some(direntry_result) = walker.next() {
-            options.check_interrupt()?;
+            options.check_cancelled()?;
             match direntry_result {
                 Ok(direntry) => {
                     let direntry_type = direntry.file_type();
@@ -718,7 +718,7 @@ mod tests {
     #[cfg(unix)]
     #[cfg(feature = "embedded")]
     #[test]
-    fn test_copy_direntry_reports_interrupted_symlink() {
+    fn test_copy_direntry_reports_cancelled_symlink() {
         let dir = tempfile::tempdir().unwrap();
         let (source, target) = (dir.path().join("source"), dir.path().join("target"));
         std::os::unix::fs::symlink("new", &source).unwrap();
@@ -730,7 +730,7 @@ mod tests {
         };
         let options = Options {
             dereference: false,
-            interrupt: crate::Interrupt::new(std::sync::Arc::new(true.into())),
+            cancel: crate::CancelFlag::new(std::sync::Arc::new(true.into())),
             ..Options::default()
         };
         // Other errors of a symlink are ignored here.
@@ -746,7 +746,7 @@ mod tests {
             &mut HashMap::new(),
             &mut HashSet::new(),
         );
-        assert!(matches!(result, Err(CpError::Interrupted)));
+        assert!(matches!(result, Err(CpError::Cancelled)));
         assert_eq!(fs::read_link(&target).unwrap(), Path::new("old"));
     }
 
@@ -754,7 +754,7 @@ mod tests {
     #[cfg(not(target_os = "wasi"))]
     #[cfg(feature = "embedded")]
     #[test]
-    fn test_copy_directory_stops_once_interrupted() {
+    fn test_copy_directory_stops_once_cancelled() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
         fs::create_dir(&source).unwrap();
@@ -762,7 +762,7 @@ mod tests {
         let target = dir.path().join("target");
         let options = Options {
             recursive: true,
-            interrupt: crate::Interrupt::new(std::sync::Arc::new(true.into())),
+            cancel: crate::CancelFlag::new(std::sync::Arc::new(true.into())),
             ..Options::default()
         };
         let result = copy_directory(
@@ -776,7 +776,7 @@ mod tests {
             &mut HashSet::new(),
             true,
         );
-        assert!(matches!(result, Err(CpError::Interrupted)));
+        assert!(matches!(result, Err(CpError::Cancelled)));
         assert!(!target.exists());
     }
 

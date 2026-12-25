@@ -5,11 +5,11 @@
 
 // mods ~ cross-platforms modules (core/bundler file)
 
+#[cfg(feature = "embedded")]
+pub mod cancel;
 pub mod clap_localization;
 pub mod display;
 pub mod error;
-#[cfg(feature = "embedded")]
-pub mod interrupt;
 pub mod io;
 pub mod line_ending;
 pub mod locale;

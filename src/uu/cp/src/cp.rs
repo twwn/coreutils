@@ -46,7 +46,7 @@ use uucore::{backup_control, update_control};
 // These are exposed for projects (e.g. nushell) that want to create an `Options` value, which
 // requires these types.
 #[cfg(feature = "embedded")]
-pub use uucore::interrupt::Interrupt;
+pub use uucore::cancel::CancelFlag;
 pub use uucore::{backup_control::BackupMode, update_control::UpdateMode};
 use uucore::{
     format_usage, parser::shortcut_value_parser::ShortcutValueParser, prompt_yes, show_error,
@@ -111,10 +111,10 @@ pub enum CpError {
     #[error("Skipped copying file (exit with error = {0})")]
     Skipped(bool),
 
-    /// [`Options::interrupt`] was set.
+    /// [`Options::cancel`] was set.
     #[cfg(feature = "embedded")]
-    #[error("{}", translate!("cp-error-interrupted"))]
-    Interrupted,
+    #[error("{}", translate!("cp-error-cancelled"))]
+    Cancelled,
 
     /// Invalid argument error
     #[error("{0}")]
@@ -393,7 +393,7 @@ pub struct Options {
     /// Lets a caller stop [`copy`] before the next file. The files copied by
     /// then stay, as when Ctrl+C ends the `cp` program.
     #[cfg(feature = "embedded")]
-    pub interrupt: Interrupt,
+    pub cancel: CancelFlag,
 }
 
 impl Default for Options {
@@ -423,7 +423,7 @@ impl Default for Options {
             set_selinux_context: false,
             context: None,
             #[cfg(feature = "embedded")]
-            interrupt: Interrupt::default(),
+            cancel: CancelFlag::default(),
         }
     }
 }
@@ -1126,11 +1126,11 @@ fn resolve_dereference(
 }
 
 impl Options {
-    /// Fails once the caller has set [`Options::interrupt`].
+    /// Fails once the caller has set [`Options::cancel`].
     #[cfg(feature = "embedded")]
-    fn check_interrupt(&self) -> CopyResult<()> {
-        if self.interrupt.is_set() {
-            return Err(CpError::Interrupted);
+    fn check_cancelled(&self) -> CopyResult<()> {
+        if self.cancel.is_set() {
+            return Err(CpError::Cancelled);
         }
         Ok(())
     }
@@ -1140,8 +1140,8 @@ impl Options {
     #[cfg(feature = "embedded")]
     fn check_stopped(&self, error: &CpError) -> CopyResult<()> {
         match error {
-            CpError::Interrupted => Err(CpError::Interrupted),
-            CpError::Skipped(_) if self.interrupt.is_set() => Err(CpError::Interrupted),
+            CpError::Cancelled => Err(CpError::Cancelled),
+            CpError::Skipped(_) if self.cancel.is_set() => Err(CpError::Cancelled),
             _ => Ok(()),
         }
     }
@@ -1149,11 +1149,11 @@ impl Options {
     /// Never fails: only the `embedded` feature lets a caller stop [`copy`].
     #[cfg(not(feature = "embedded"))]
     #[allow(clippy::unnecessary_wraps)]
-    fn check_interrupt(&self) -> CopyResult<()> {
+    fn check_cancelled(&self) -> CopyResult<()> {
         Ok(())
     }
 
-    /// Never fails, as [`Self::check_interrupt`].
+    /// Never fails, as [`Self::check_cancelled`].
     #[cfg(not(feature = "embedded"))]
     #[allow(clippy::unnecessary_wraps)]
     fn check_stopped(&self, _error: &CpError) -> CopyResult<()> {
@@ -1395,7 +1395,7 @@ impl Options {
             set_selinux_context,
             context,
             #[cfg(feature = "embedded")]
-            interrupt: Interrupt::default(),
+            cancel: CancelFlag::default(),
         };
 
         Ok(options)
@@ -1594,7 +1594,7 @@ pub fn copy(sources: &[PathBuf], target: &Path, options: &Options) -> CopyResult
     };
 
     for source in sources {
-        options.check_interrupt()?;
+        options.check_cancelled()?;
         let normalized_source = normalize_path(source);
         if options.backup == BackupMode::None && !seen_sources.insert(normalized_source) {
             let file_type = if source.symlink_metadata()?.file_type().is_dir() {
@@ -2385,7 +2385,7 @@ fn handle_existing_dest(
         options.overwrite.verify(dest, options.debug)?;
     }
     // Before the backup, which replaces an older one.
-    options.check_interrupt()?;
+    options.check_cancelled()?;
 
     let mut is_dest_removed = false;
     let backup_path = backup_control::get_backup_path(options.backup, dest, &options.backup_suffix);
@@ -2473,7 +2473,7 @@ fn delete_dest_if_needed_and_allowed(
 }
 
 fn delete_path(path: &Path, options: &Options) -> CopyResult<()> {
-    options.check_interrupt()?;
+    options.check_cancelled()?;
 
     // Windows requires clearing readonly attribute before deletion when using --force
     #[cfg(windows)]
@@ -3264,7 +3264,7 @@ fn copy_helper(
         let nofollow = !options.dereference(source_in_command_line);
         // Before the target is opened, which empties it. A prompt may have
         // waited since the last check.
-        options.check_interrupt()?;
+        options.check_cancelled()?;
         let copy_debug = copy_on_write(
             source,
             dest,
@@ -3425,15 +3425,15 @@ mod tests {
 
     #[cfg(feature = "embedded")]
     #[test]
-    fn test_only_a_stop_counts_as_interrupted() {
+    fn test_only_a_stop_counts_as_cancelled() {
         use crate::CpError;
         for flag in [false, true] {
             let options = crate::Options {
-                interrupt: crate::Interrupt::new(std::sync::Arc::new(flag.into())),
+                cancel: crate::CancelFlag::new(std::sync::Arc::new(flag.into())),
                 ..crate::Options::default()
             };
             let stopped = |error| options.check_stopped(&error).is_err();
-            assert!(stopped(CpError::Interrupted));
+            assert!(stopped(CpError::Cancelled));
             assert_eq!(stopped(CpError::Skipped(true)), flag);
             assert!(!stopped(CpError::IoErr(
                 std::io::ErrorKind::StorageFull.into()
@@ -3445,7 +3445,7 @@ mod tests {
     #[cfg(not(target_os = "wasi"))]
     #[cfg(feature = "embedded")]
     #[test]
-    fn test_copy_stops_once_interrupted() {
+    fn test_copy_stops_once_cancelled() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
         std::fs::write(&source, "data").unwrap();
@@ -3453,11 +3453,11 @@ mod tests {
         let options = crate::Options {
             // No later step of this mode looks at the flag.
             copy_mode: crate::CopyMode::Link,
-            interrupt: crate::Interrupt::new(std::sync::Arc::new(true.into())),
+            cancel: crate::CancelFlag::new(std::sync::Arc::new(true.into())),
             ..crate::Options::default()
         };
         let result = crate::copy(&[source], &target, &options);
-        assert!(matches!(result, Err(crate::CpError::Interrupted)));
+        assert!(matches!(result, Err(crate::CpError::Cancelled)));
         assert!(!target.exists());
     }
 
@@ -3477,7 +3477,7 @@ mod tests {
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let options = crate::Options {
             recursive: true,
-            interrupt: crate::Interrupt::new(std::sync::Arc::clone(&flag)),
+            cancel: crate::CancelFlag::new(std::sync::Arc::clone(&flag)),
             ..crate::Options::default()
         };
         let result = std::thread::scope(|scope| {
@@ -3490,14 +3490,14 @@ mod tests {
             });
             crate::copy(&[source], &target, &options)
         });
-        assert!(matches!(result, Err(crate::CpError::Interrupted)));
+        assert!(matches!(result, Err(crate::CpError::Cancelled)));
         assert!(copied() < FILES);
     }
 
     #[cfg(not(target_os = "wasi"))]
     #[cfg(feature = "embedded")]
     #[test]
-    fn test_copy_file_keeps_target_once_interrupted() {
+    fn test_copy_file_keeps_target_once_cancelled() {
         let dir = tempfile::tempdir().unwrap();
         let [source, target, new] = ["source", "target", "new"].map(|n| dir.path().join(n));
         std::fs::write(&source, "new").unwrap();
@@ -3507,7 +3507,7 @@ mod tests {
             crate::ClobberMode::RemoveDestination,
         ] {
             let options = crate::Options {
-                interrupt: crate::Interrupt::new(std::sync::Arc::new(true.into())),
+                cancel: crate::CancelFlag::new(std::sync::Arc::new(true.into())),
                 overwrite: crate::OverwriteMode::Clobber(mode),
                 backup: crate::BackupMode::Simple,
                 backup_suffix: "~".into(),
@@ -3525,7 +3525,7 @@ mod tests {
                     &mut std::collections::HashSet::default(),
                     true,
                 );
-                assert!(matches!(result, Err(crate::CpError::Interrupted)));
+                assert!(matches!(result, Err(crate::CpError::Cancelled)));
             }
             assert!(crate::delete_path(&target, &options).is_err());
             assert_eq!(std::fs::read(&target).unwrap(), b"old");

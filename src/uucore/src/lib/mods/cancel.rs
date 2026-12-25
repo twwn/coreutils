@@ -10,10 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The caller's flag that asks a running utility to stop, for example set by
 /// its Ctrl+C handler. Without a flag, the default, it is never set.
+///
+/// This has nothing to do with signals or `EINTR`: the utility only reads the
+/// flag. The caller handles its signals itself.
 #[derive(Clone, Debug, Default)]
-pub struct Interrupt(Option<Arc<AtomicBool>>);
+pub struct CancelFlag(Option<Arc<AtomicBool>>);
 
-impl Interrupt {
+impl CancelFlag {
     pub fn new(flag: Arc<AtomicBool>) -> Self {
         Self(Some(flag))
     }
@@ -26,13 +29,13 @@ impl Interrupt {
 }
 
 /// Two are equal when they share the flag, or when neither has one.
-impl PartialEq for Interrupt {
+impl PartialEq for CancelFlag {
     fn eq(&self, other: &Self) -> bool {
         self.0.as_ref().map(Arc::as_ptr) == other.0.as_ref().map(Arc::as_ptr)
     }
 }
 
-impl Eq for Interrupt {}
+impl Eq for CancelFlag {}
 
 #[cfg(test)]
 mod tests {
@@ -41,19 +44,19 @@ mod tests {
     #[test]
     fn test_follows_the_flag() {
         let flag = Arc::new(AtomicBool::new(false));
-        let interrupt = Interrupt::new(Arc::clone(&flag));
-        assert!(!interrupt.is_set());
+        let cancel = CancelFlag::new(Arc::clone(&flag));
+        assert!(!cancel.is_set());
         flag.store(true, Ordering::Relaxed);
-        assert!(interrupt.is_set());
-        assert!(!Interrupt::default().is_set());
+        assert!(cancel.is_set());
+        assert!(!CancelFlag::default().is_set());
     }
 
     #[test]
     fn test_equal_only_when_sharing_the_flag() {
-        let interrupt = Interrupt::new(Arc::default());
-        assert_eq!(interrupt, interrupt.clone());
-        assert_ne!(interrupt, Interrupt::new(Arc::default()));
-        assert_ne!(interrupt, Interrupt::default());
-        assert_eq!(Interrupt::default(), Interrupt::default());
+        let cancel = CancelFlag::new(Arc::default());
+        assert_eq!(cancel, cancel.clone());
+        assert_ne!(cancel, CancelFlag::new(Arc::default()));
+        assert_ne!(cancel, CancelFlag::default());
+        assert_eq!(CancelFlag::default(), CancelFlag::default());
     }
 }

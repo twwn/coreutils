@@ -40,7 +40,7 @@ pub use uucore_procs::*;
 
 // * cross-platform modules
 #[cfg(feature = "embedded")]
-pub use crate::mods::interrupt;
+pub use crate::mods::cancel;
 pub use crate::mods::io;
 pub use crate::mods::{clap_localization, display, error, line_ending, locale, panic, posix};
 

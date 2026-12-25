@@ -730,10 +730,11 @@ mod tests {
         };
         let options = Options {
             dereference: false,
+            // Skips the file, so that the flag decides.
+            overwrite: crate::OverwriteMode::NoClobber,
             cancel: crate::CancelFlag::new(std::sync::Arc::new(true.into())),
             ..Options::default()
         };
-        // Other errors of a symlink are ignored here.
         let result = copy_direntry(
             None,
             &entry,

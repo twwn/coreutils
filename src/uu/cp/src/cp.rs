@@ -390,8 +390,8 @@ pub struct Options {
     pub set_selinux_context: bool,
     // --context
     pub context: Option<String>,
-    /// Lets a caller stop [`copy`] before the next file. The files copied by
-    /// then stay, as when Ctrl+C ends the `cp` program.
+    /// Lets a caller stop [`copy`] before the next file. What was copied by then
+    /// stays as it is, as when Ctrl+C ends the `cp` program.
     #[cfg(feature = "embedded")]
     pub cancel: CancelFlag,
 }
@@ -1126,37 +1126,40 @@ fn resolve_dereference(
 }
 
 impl Options {
-    /// Fails once the caller has set [`Options::cancel`].
-    #[cfg(feature = "embedded")]
+    /// Fails once the caller has set [`Options::cancel`]. Only called where a stop
+    /// is safe: not between removing an old target and writing the new one.
+    #[cfg_attr(not(feature = "embedded"), allow(clippy::unnecessary_wraps))]
     fn check_cancelled(&self) -> CopyResult<()> {
+        #[cfg(feature = "embedded")]
         if self.cancel.is_set() {
             return Err(CpError::Cancelled);
         }
         Ok(())
     }
 
-    /// Fails if `error` means that the caller stopped the copy. A prompt counts
-    /// as declined then. Any other error has to be reported as always.
-    #[cfg(feature = "embedded")]
+    /// Fails if `error` means that the caller stopped the copy. A skipped file,
+    /// such as after a declined prompt, counts too. Other errors are reported.
+    #[cfg_attr(
+        not(feature = "embedded"),
+        allow(clippy::unnecessary_wraps, unused_variables)
+    )]
     fn check_stopped(&self, error: &CpError) -> CopyResult<()> {
-        match error {
-            CpError::Cancelled => Err(CpError::Cancelled),
-            CpError::Skipped(_) if self.cancel.is_set() => Err(CpError::Cancelled),
-            _ => Ok(()),
+        #[cfg(feature = "embedded")]
+        if matches!(error, CpError::Cancelled)
+            || matches!(error, CpError::Skipped(_)) && self.cancel.is_set()
+        {
+            return Err(CpError::Cancelled);
         }
-    }
-
-    /// Never fails: only the `embedded` feature lets a caller stop [`copy`].
-    #[cfg(not(feature = "embedded"))]
-    #[allow(clippy::unnecessary_wraps)]
-    fn check_cancelled(&self) -> CopyResult<()> {
         Ok(())
     }
 
-    /// Never fails, as [`Self::check_cancelled`].
-    #[cfg(not(feature = "embedded"))]
-    #[allow(clippy::unnecessary_wraps)]
-    fn check_stopped(&self, _error: &CpError) -> CopyResult<()> {
+    /// Asks before overwriting `dest`, if needed. The caller may have stopped the
+    /// copy while the prompt was waiting.
+    fn verify_overwrite(&self, dest: &Path) -> CopyResult<()> {
+        self.overwrite.verify(dest, self.debug)?;
+        if matches!(self.overwrite, OverwriteMode::Interactive(_)) {
+            self.check_cancelled()?;
+        }
         Ok(())
     }
 
@@ -1576,7 +1579,7 @@ pub fn copy(sources: &[PathBuf], target: &Path, options: &Options) -> CopyResult
     let mut created_parent_dirs: HashSet<PathBuf> = HashSet::new();
 
     let progress_bar = if options.progress_bar {
-        let pb = ProgressBar::new(disk_usage(sources, options.recursive)?)
+        let pb = ProgressBar::new(disk_usage(sources, options)?)
             .with_style(
                 ProgressStyle::with_template(
                     "{msg}: [{elapsed_precise}] {wide_bar} {bytes:>7}/{total_bytes:7}",
@@ -2382,10 +2385,8 @@ fn handle_existing_dest(
     }
 
     if options.update != UpdateMode::IfOlder {
-        options.overwrite.verify(dest, options.debug)?;
+        options.verify_overwrite(dest)?;
     }
-    // Before the backup, which replaces an older one.
-    options.check_cancelled()?;
 
     let mut is_dest_removed = false;
     let backup_path = backup_control::get_backup_path(options.backup, dest, &options.backup_suffix);
@@ -2473,8 +2474,6 @@ fn delete_dest_if_needed_and_allowed(
 }
 
 fn delete_path(path: &Path, options: &Options) -> CopyResult<()> {
-    options.check_cancelled()?;
-
     // Windows requires clearing readonly attribute before deletion when using --force
     #[cfg(windows)]
     if options.force()
@@ -2698,7 +2697,7 @@ fn handle_copy_mode(
                     }
                     return Ok(PerformedAction::Skipped);
                 }
-                options.overwrite.verify(dest, options.debug)?;
+                options.verify_overwrite(dest)?;
             }
         }
     }
@@ -3262,9 +3261,6 @@ fn copy_helper(
         // applying O_NOFOLLOW here only with `-P`.
         #[cfg(unix)]
         let nofollow = !options.dereference(source_in_command_line);
-        // Before the target is opened, which empties it. A prompt may have
-        // waited since the last check.
-        options.check_cancelled()?;
         let copy_debug = copy_on_write(
             source,
             dest,
@@ -3384,15 +3380,15 @@ pub fn localize_to_target(root: &Path, source: &Path, target: &Path) -> CopyResu
 /// Get the total size of a slice of files and directories.
 ///
 /// This function is much like the `du` utility, by recursively getting the sizes of files in directories.
-/// Files are not deduplicated when appearing in multiple sources. If `recursive` is set to `false`, the
+/// Files are not deduplicated when appearing in multiple sources. If `options.recursive` is `false`, the
 /// directories in `paths` will be ignored.
-fn disk_usage(paths: &[PathBuf], recursive: bool) -> io::Result<u64> {
+fn disk_usage(paths: &[PathBuf], options: &Options) -> CopyResult<u64> {
     let mut total = 0;
     for p in paths {
         let md = fs::metadata(p)?;
         if md.file_type().is_dir() {
-            if recursive {
-                total += disk_usage_directory(p)?;
+            if options.recursive {
+                total += disk_usage_directory(p, options)?;
             }
         } else {
             total += md.len();
@@ -3402,13 +3398,14 @@ fn disk_usage(paths: &[PathBuf], recursive: bool) -> io::Result<u64> {
 }
 
 /// A helper for `disk_usage` specialized for directories.
-fn disk_usage_directory(p: &Path) -> io::Result<u64> {
+fn disk_usage_directory(p: &Path, options: &Options) -> CopyResult<u64> {
     let mut total = 0;
 
     for entry in fs::read_dir(p)? {
+        options.check_cancelled()?;
         let entry = entry?;
         if entry.file_type()?.is_dir() {
-            total += disk_usage_directory(&entry.path())?;
+            total += disk_usage_directory(&entry.path(), options)?;
         } else {
             total += entry.metadata()?.len();
         }
@@ -3494,44 +3491,75 @@ mod tests {
         assert!(copied() < FILES);
     }
 
+    /// A stop must not leave the old target removed without a new one.
     #[cfg(not(target_os = "wasi"))]
     #[cfg(feature = "embedded")]
     #[test]
-    fn test_copy_file_keeps_target_once_cancelled() {
+    fn test_file_is_finished_once_begun() {
+        use crate::{BackupMode, ClobberMode};
         let dir = tempfile::tempdir().unwrap();
-        let [source, target, new] = ["source", "target", "new"].map(|n| dir.path().join(n));
+        let [source, target] = ["source", "target"].map(|n| dir.path().join(n));
         std::fs::write(&source, "new").unwrap();
-        std::fs::write(&target, "old").unwrap();
-        for mode in [
-            crate::ClobberMode::Standard,
-            crate::ClobberMode::RemoveDestination,
-        ] {
+        let run = |clobber, backup| {
             let options = crate::Options {
                 cancel: crate::CancelFlag::new(std::sync::Arc::new(true.into())),
-                overwrite: crate::OverwriteMode::Clobber(mode),
-                backup: crate::BackupMode::Simple,
+                overwrite: crate::OverwriteMode::Clobber(clobber),
+                backup,
                 backup_suffix: "~".into(),
                 ..crate::Options::default()
             };
-            for dest in [&target, &new] {
-                let result = crate::copy_file(
-                    None,
-                    &source,
-                    dest,
-                    &options,
-                    &mut std::collections::HashSet::default(),
-                    &std::collections::HashSet::default(),
-                    &mut std::collections::HashMap::default(),
-                    &mut std::collections::HashSet::default(),
-                    true,
-                );
-                assert!(matches!(result, Err(crate::CpError::Cancelled)));
-            }
-            assert!(crate::delete_path(&target, &options).is_err());
-            assert_eq!(std::fs::read(&target).unwrap(), b"old");
-            assert!(!dir.path().join("target~").exists());
-            assert!(!new.exists());
+            let result = crate::copy_file(
+                None,
+                &source,
+                &target,
+                &options,
+                &mut std::collections::HashSet::default(),
+                &std::collections::HashSet::default(),
+                &mut std::collections::HashMap::default(),
+                &mut std::collections::HashSet::default(),
+                true,
+            );
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(std::fs::read(&target).unwrap(), b"new");
+            std::fs::remove_file(&target).unwrap();
+        };
+
+        std::fs::write(&target, "old").unwrap();
+        run(ClobberMode::RemoveDestination, BackupMode::None);
+
+        std::fs::write(&target, "old").unwrap();
+        let mut read_only = std::fs::metadata(&target).unwrap().permissions();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&target, read_only).unwrap();
+        run(ClobberMode::Force, BackupMode::None);
+
+        #[cfg(unix)]
+        {
+            // Another name of the source is removed even earlier.
+            std::fs::hard_link(&source, &target).unwrap();
+            run(ClobberMode::RemoveDestination, BackupMode::None);
+
+            // The backup renames a symlink.
+            std::os::unix::fs::symlink("elsewhere", &target).unwrap();
+            std::fs::write(dir.path().join("elsewhere"), "old").unwrap();
+            run(ClobberMode::Standard, BackupMode::Simple);
+            assert!(dir.path().join("target~").is_symlink());
         }
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[cfg(feature = "embedded")]
+    #[test]
+    fn test_size_scan_stops_once_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), "data").unwrap();
+        let options = crate::Options {
+            recursive: true,
+            cancel: crate::CancelFlag::new(std::sync::Arc::new(true.into())),
+            ..crate::Options::default()
+        };
+        let result = crate::disk_usage(&[dir.path().into()], &options);
+        assert!(matches!(result, Err(crate::CpError::Cancelled)));
     }
 
     #[test]

@@ -1121,6 +1121,16 @@ fn resolve_dereference(
 }
 
 impl Options {
+    /// Fails if `error` means that the caller stopped the copy. A prompt counts
+    /// as declined then. Any other error has to be reported as always.
+    fn check_stopped(&self, error: &CpError) -> CopyResult<()> {
+        match error {
+            CpError::Interrupted => Err(CpError::Interrupted),
+            CpError::Skipped(_) if self.interrupt.is_set() => Err(CpError::Interrupted),
+            _ => Ok(()),
+        }
+    }
+
     #[allow(clippy::cognitive_complexity)]
     fn from_matches(matches: &ArgMatches) -> CopyResult<Self> {
         let not_implemented_opts = vec![
@@ -1606,9 +1616,7 @@ pub fn copy(sources: &[PathBuf], target: &Path, options: &Options) -> CopyResult
                 &mut copied_files,
                 &mut created_parent_dirs,
             ) {
-                if matches!(error, CpError::Interrupted) {
-                    return Err(error);
-                }
+                options.check_stopped(&error)?;
                 show_error_if_needed(&error);
                 if !matches!(error, CpError::Skipped(false)) {
                     non_fatal_errors = true;
@@ -3392,6 +3400,23 @@ mod tests {
 
     use crate::{Attributes, Preserve, aligned_ancestors, localize_to_target};
     use std::path::Path;
+
+    #[test]
+    fn test_only_a_stop_counts_as_interrupted() {
+        use crate::CpError;
+        for flag in [false, true] {
+            let options = crate::Options {
+                interrupt: crate::Interrupt::new(std::sync::Arc::new(flag.into())),
+                ..crate::Options::default()
+            };
+            let stopped = |error| options.check_stopped(&error).is_err();
+            assert!(stopped(CpError::Interrupted));
+            assert_eq!(stopped(CpError::Skipped(true)), flag);
+            assert!(!stopped(CpError::IoErr(
+                std::io::ErrorKind::StorageFull.into()
+            )));
+        }
+    }
 
     // `std::env::temp_dir` aborts under WASI.
     #[cfg(not(target_os = "wasi"))]

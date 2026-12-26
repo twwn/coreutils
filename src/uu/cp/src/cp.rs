@@ -2227,6 +2227,28 @@ fn finish_rename(dest: &Path, backup_path: &Path, can_remove: bool) -> CopyResul
     Err(translate!("cp-error-file-exists", "path" => backup_path.quote()).into())
 }
 
+/// Back up a regular file by renaming it, or by copying it if it can't be renamed.
+/// Returns whether `dest` was moved away.
+fn backup_regular_file(dest: &Path, backup_path: &Path, options: &Options) -> CopyResult<bool> {
+    if let Err(err) = fs::rename(dest, backup_path) {
+        // E.g. a mount point, or on Windows a file that is open in another program (32).
+        let is_refused = matches!(
+            err.kind(),
+            io::ErrorKind::PermissionDenied
+                | io::ErrorKind::ResourceBusy
+                | io::ErrorKind::CrossesDevices
+        ) || (cfg!(windows) && err.raw_os_error() == Some(32));
+        // After other errors, the backup could already be the only copy.
+        if !is_refused {
+            return Err(err.into());
+        }
+        backup_dest(dest, backup_path, false, options)?;
+        return Ok(false);
+    }
+    finish_rename(dest, backup_path, true)?;
+    Ok(true)
+}
+
 /// Only allow a backup or unlink of a hard link if the paths resolve to
 /// distinct entries. A failed lookup cannot establish that it is safe.
 fn paths_are_distinct_entries(source: &Path, dest: &Path) -> bool {
@@ -2356,10 +2378,19 @@ fn handle_existing_dest(
             return Err(translate!("cp-error-backing-up-destroy-source", "dest" => dest.quote(), "source" => source.quote())
             .into());
         }
-        // Copying a FIFO would wait for a writer. A directory must not make way for a file.
         let dest_type = dest.symlink_metadata()?.file_type();
-        is_dest_removed = !dest_type.is_file() && !dest_type.is_dir();
-        backup_dest(dest, backup_path, is_dest_removed, options)?;
+        // Renaming would take the source away if it's the same file. With -u, `dest` may
+        // have to stay, which only gets checked later.
+        let must_copy =
+            options.update == UpdateMode::IfOlder || paths_refer_to_same_file(source, dest, false);
+        is_dest_removed = if dest_type.is_file() && !must_copy {
+            backup_regular_file(dest, backup_path, options)?
+        } else {
+            // Copying a FIFO would wait for a writer. A directory must not make way for a file.
+            let rename = !dest_type.is_file() && !dest_type.is_dir();
+            backup_dest(dest, backup_path, rename, options)?;
+            rename
+        };
     }
     if !is_dest_removed {
         delete_dest_if_needed_and_allowed(
@@ -2897,6 +2928,14 @@ fn copy_file(
         }
         backup_path =
             handle_existing_dest(source, dest, options, source_in_command_line, copied_files)?;
+        // On Windows, `are_hardlinks_to_same_file` is always false.
+        if cfg!(windows)
+            && backup_path.is_some()
+            && options.copy_mode == CopyMode::Copy
+            && paths_refer_to_same_file(source, dest, false)
+        {
+            return Ok(());
+        }
         if are_hardlinks_to_same_file(source, dest) {
             if options.copy_mode == CopyMode::Copy {
                 return Ok(());
@@ -2941,15 +2980,19 @@ fn copy_file(
         // if we encounter a matching device/inode pair in the source tree
         // we can arrange to create a hard link between the corresponding names
         // in the destination tree.
-        if let Some(new_source) = copied_files.get(
-            &FileInformation::from_path(source, options.dereference(source_in_command_line))
-                .map_err(|e| {
-                    CpError::IoErrContext(
-                        e,
-                        translate!("cp-error-cannot-stat-context", "source" => source.quote()),
-                    )
-                })?,
-        ) {
+        // `dest` itself can be the first copy. It's already removed or renamed then.
+        if let Some(new_source) = copied_files
+            .get(
+                &FileInformation::from_path(source, options.dereference(source_in_command_line))
+                    .map_err(|e| {
+                        CpError::IoErrContext(
+                            e,
+                            translate!("cp-error-cannot-stat-context", "source" => source.quote()),
+                        )
+                    })?,
+            )
+            .filter(|new_source| *new_source != dest)
+        {
             fs::hard_link(new_source, dest)?;
 
             if options.verbose {

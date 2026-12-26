@@ -10,6 +10,8 @@ use rstest::rstest;
 use uucore::display::Quotable;
 #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
 use uucore::selinux::get_getfattr_output;
+#[cfg(windows)]
+use uutests::at_and_ts;
 use uutests::util::TestScenario;
 use uutests::{at_and_ucmd, new_ucmd, path, util_name};
 
@@ -1886,6 +1888,92 @@ fn test_cp_backup_existing_target_is_fifo() {
 }
 
 #[test]
+#[cfg(all(unix, not(target_os = "android")))]
+fn test_cp_backup_renames_dest() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("source", "new");
+    at.write("dest", "old");
+    at.hard_link("dest", "other_link");
+    at.set_readonly("dest");
+
+    ucmd.args(&["--backup=simple", "source", "dest"])
+        .succeeds()
+        .no_output();
+
+    assert_eq!(at.read("dest"), "new");
+    assert_eq!(at.read("dest~"), "old");
+    assert_eq!(at.read("other_link"), "old");
+}
+
+#[uutests::wasi_ignore(SymlinkHardlinkCaps)]
+#[test]
+#[cfg(not(target_os = "android"))]
+fn test_cp_backup_is_already_a_hard_link_to_dest() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("source", "new");
+    at.write("dest", "old");
+    at.hard_link("dest", "dest~");
+
+    ucmd.args(&["--backup=simple", "source", "dest"])
+        .succeeds()
+        .no_output();
+
+    assert_eq!(at.read("dest"), "new");
+    assert_eq!(at.read("dest~"), "old");
+}
+
+#[test]
+#[cfg(windows)]
+fn test_cp_backup_replaces_readonly_backup() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("source", "new");
+    at.write("dest", "old");
+    at.write("dest~", "older");
+    at.set_readonly("dest~");
+
+    ucmd.args(&["--backup=simple", "source", "dest"])
+        .succeeds()
+        .no_output();
+
+    assert_eq!(at.read("dest"), "new");
+    assert_eq!(at.read("dest~"), "old");
+}
+
+#[test]
+#[cfg(unix)]
+fn test_cp_archive_backup_same_source_twice() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("source", "new");
+    at.mkdir("dir");
+    at.write("dir/source", "old");
+
+    ucmd.args(&["-a", "--backup=numbered", "source", "source", "dir"])
+        .succeeds()
+        .no_output();
+
+    assert_eq!(at.read("dir/source"), "new");
+    assert_eq!(at.read("dir/source.~1~"), "old");
+    assert_eq!(at.read("dir/source.~2~"), "new");
+}
+
+#[uutests::wasi_ignore(SymlinkHardlinkCaps)]
+#[test]
+#[cfg(all(unix, not(target_os = "android")))]
+fn test_cp_backup_keeps_source_that_is_a_hard_link_to_dest() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("source", "content");
+    at.hard_link("source", "dest");
+
+    ucmd.args(&["--backup=simple", "source", "dest"])
+        .succeeds()
+        .no_output();
+
+    for name in ["source", "dest", "dest~"] {
+        assert_eq!(at.read(name), "content");
+    }
+}
+
+#[test]
 #[cfg(unix)]
 fn test_cp_backup_dest_is_fifo() {
     let (at, mut ucmd) = at_and_ucmd!();
@@ -2028,6 +2116,73 @@ fn test_cp_numbered_if_existing_backup(#[case] backup_arg: &str) {
     assert!(at.file_exists(existing_backup));
     assert_eq!(
         at.read(format!("{TEST_HOW_ARE_YOU_SOURCE}.~2~")),
+        "How are you?\n"
+    );
+}
+
+#[test]
+fn test_cp_backup_case_variant_of_source() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    // On a case-insensitive filesystem the variant names the source file, on a
+    // case-sensitive one it is a separate file and there is nothing to test.
+    let variant = TEST_HOW_ARE_YOU_SOURCE.to_uppercase();
+    if !at.file_exists(&variant) {
+        return;
+    }
+
+    ucmd.arg("--backup=simple")
+        .arg(TEST_HOW_ARE_YOU_SOURCE)
+        .arg(&variant)
+        .succeeds()
+        .no_stderr();
+
+    // The source is not moved away and keeps its content.
+    assert_eq!(at.read(TEST_HOW_ARE_YOU_SOURCE), "How are you?\n");
+    // The backup holds the content of the source.
+    assert_eq!(at.read(format!("{variant}~")), "How are you?\n");
+}
+
+#[test]
+#[cfg(windows)]
+fn test_cp_backup_replaces_destination_held_open_for_delete() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use uucore::windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+
+    let (at, ts) = at_and_ts!();
+    // The sharing a running image is held with on Windows. #3034
+    let share_mode = FILE_SHARE_READ | FILE_SHARE_DELETE;
+
+    // Without a backup the destination cannot be overwritten in place.
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(share_mode)
+        .open(at.subdir.join(TEST_HOW_ARE_YOU_SOURCE))
+        .expect("hold the destination open the way a running image is held");
+    ts.ucmd()
+        .arg(TEST_HELLO_WORLD_SOURCE)
+        .arg(TEST_HOW_ARE_YOU_SOURCE)
+        .fails()
+        .no_stdout();
+    drop(held);
+    assert_eq!(at.read(TEST_HOW_ARE_YOU_SOURCE), "How are you?\n");
+
+    // Backing the destination up by moving it aside replaces it.
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(share_mode)
+        .open(at.subdir.join(TEST_HOW_ARE_YOU_SOURCE))
+        .expect("hold the destination open the way a running image is held");
+    ts.ucmd()
+        .arg("--backup=simple")
+        .arg(TEST_HELLO_WORLD_SOURCE)
+        .arg(TEST_HOW_ARE_YOU_SOURCE)
+        .succeeds()
+        .no_stderr();
+    drop(held);
+    assert_eq!(at.read(TEST_HOW_ARE_YOU_SOURCE), "Hello, World!\n");
+    assert_eq!(
+        at.read(format!("{TEST_HOW_ARE_YOU_SOURCE}~")),
         "How are you?\n"
     );
 }

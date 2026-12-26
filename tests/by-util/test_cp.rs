@@ -5789,6 +5789,129 @@ fn test_cp_remove_destination_attributes_only_regular_file() {
     );
 }
 
+#[rstest]
+#[case::simple(&["-b"], "b~")]
+#[case::numbered(&["--backup=numbered"], "b.~1~")]
+#[case::force(&["-b", "-f"], "b~")]
+#[case::update(&["-b", "-u"], "b~")]
+fn test_cp_attributes_only_backup(#[case] args: &[&str], #[case] backup: &str) {
+    use filetime::{FileTime, set_file_mtime};
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a", "new");
+    at.write("b", "old");
+    let a_time = FileTime::from_unix_time(1_600_003_600, 0);
+    let b_time = FileTime::from_unix_time(1_600_000_000, 0);
+    set_file_mtime(at.plus("a"), a_time).unwrap();
+    set_file_mtime(at.plus("b"), b_time).unwrap();
+
+    ucmd.args(args)
+        .args(&["--attributes-only", "--preserve=timestamps", "a", "b"])
+        .succeeds()
+        .no_output();
+
+    let mtime = |name: &str| FileTime::from_last_modification_time(&at.metadata(name));
+    assert_eq!(at.read("b"), "");
+    assert_eq!(mtime("b"), a_time);
+    assert_eq!(at.read(backup), "old");
+    assert_eq!(mtime(backup), b_time);
+}
+
+/// `b` stays: it's newer, the prompt is declined, or `b~` or `b` itself is the source.
+#[rstest]
+#[case::update(&["-bu", "a", "b"], true)]
+#[case::declined(&["-bi", "a", "b"], true)]
+#[case::source_is_backup(&["-b", "b~", "b"], false)]
+#[case::same_file(&["-bf", "b", "b"], true)]
+fn test_cp_attributes_only_backup_keeps_dest(#[case] args: &[&str], #[case] succeeds: bool) {
+    use filetime::{FileTime, set_file_mtime};
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a", "new");
+    at.write("b", "old");
+    at.write("b~", "older");
+    set_file_mtime(at.plus("a"), FileTime::from_unix_time(1_600_000_000, 0)).unwrap();
+
+    ucmd.arg("--attributes-only").args(args);
+    if args.contains(&"-bi") {
+        ucmd.pipe_in("n\n");
+    }
+    let result = ucmd.run();
+
+    assert_eq!(result.succeeded(), succeeds);
+    assert_eq!(at.read("b"), "old");
+    assert_eq!(at.read("b~"), "older");
+}
+
+#[uutests::wasi_ignore(SymlinkHardlinkCaps)]
+#[rstest]
+#[case::hard_link(false)]
+#[case::symlink(true)]
+#[cfg(not(target_os = "android"))] // no hard links in the test directory
+fn test_cp_attributes_only_backup_dest_is_link_to_source(#[case] symlink: bool) {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a", "content");
+    if symlink {
+        at.relative_symlink_file("a", "b");
+    } else {
+        at.hard_link("a", "b");
+    }
+
+    ucmd.args(&["-b", "--attributes-only", "a", "b"])
+        .succeeds()
+        .no_output();
+
+    assert_eq!(at.read("a"), "content");
+    assert_eq!(at.read("b"), "");
+    assert_eq!(at.read("b~"), "content");
+    assert_eq!(at.is_symlink("b~"), symlink);
+}
+
+#[uutests::wasi_ignore(NoFifo)]
+#[test]
+#[cfg(all(unix, not(target_os = "android")))]
+fn test_cp_attributes_only_backup_source_is_fifo() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkfifo("a");
+    at.write("b", "old");
+
+    ucmd.args(&["-R", "-b", "--attributes-only", "a", "b"])
+        .succeeds()
+        .no_output();
+
+    assert!(at.is_fifo("b"));
+    assert_eq!(at.read("b~"), "old");
+}
+
+/// With a backup, nothing is in the way of the symlink.
+#[test]
+fn test_cp_attributes_only_backup_source_is_symlink() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("file", "content");
+    at.relative_symlink_file("file", "link");
+    at.write("target", "old");
+
+    ucmd.args(&["-b", "--attributes-only", "-P", "link", "target"])
+        .succeeds()
+        .no_output();
+
+    assert_eq!(at.resolve_link("target"), "file");
+    assert_eq!(at.read("target~"), "old");
+}
+
+#[test]
+fn test_cp_attributes_only_backup_dest_directory() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a", "new");
+    at.mkdir_all("d/a");
+
+    ucmd.args(&["-b", "--attributes-only", "a", "d"])
+        .fails_with_code(1);
+
+    assert!(at.dir_exists("d/a"));
+    assert!(!at.dir_exists("d/a~"));
+}
+
 #[test]
 #[cfg(unix)]
 fn test_cp_attributes_only_dest_open_error() {
@@ -10251,4 +10374,22 @@ fn test_cp_parents_verbose_quotes_directories() {
         let result = ucmd.args(&["-v", "--parents", source, "d"]).succeeds();
         result.stdout_contains("'a' -> 'd/a'\n\"a/it's\" -> \"d/a/it's\"\n");
     }
+}
+
+/// On macOS, "é" as one or two characters is the same name.
+#[rstest]
+#[case::single_link(false)]
+#[case::hard_link(true)]
+#[cfg(target_os = "macos")]
+fn test_cp_attributes_only_backup_same_file_other_unicode_form(#[case] has_hard_link: bool) {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("\u{e9}", "content");
+    if has_hard_link {
+        at.hard_link("\u{e9}", "other");
+    }
+
+    ucmd.args(&["-b", "--attributes-only", "\u{e9}", "e\u{301}"])
+        .run();
+
+    assert_eq!(at.read("\u{e9}"), "content");
 }

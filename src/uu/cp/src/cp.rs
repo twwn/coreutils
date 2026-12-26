@@ -2193,10 +2193,10 @@ fn context_for(src: &Path, dest: &Path) -> String {
 }
 
 /// Implements a simple backup copy for the destination file .
-/// if `is_dest_symlink` flag is set to true dest will be renamed to `backup_path`
+/// if `rename` flag is set to true dest will be renamed to `backup_path`
 /// TODO: for the backup, should this function be replaced by `copy_file(...)`?
-fn backup_dest(dest: &Path, backup_path: &Path, is_dest_symlink: bool) -> CopyResult<()> {
-    if is_dest_symlink {
+fn backup_dest(dest: &Path, backup_path: &Path, rename: bool) -> CopyResult<()> {
+    if rename {
         fs::rename(dest, backup_path)?;
     } else {
         match fs::remove_file(backup_path) {
@@ -2216,6 +2216,18 @@ fn paths_are_distinct_entries(source: &Path, dest: &Path) -> bool {
         .ok()
         .zip(canonicalize(dest, MissingHandling::Normal, ResolveMode::Physical).ok())
         .is_some_and(|(s, d)| s != d)
+}
+
+/// Whether both paths could be the same directory entry: the same file, with only one link
+/// or the same name (in any case). A hard link with another name isn't.
+fn may_be_same_entry(path1: &Path, path2: &Path) -> bool {
+    let name = |path: &Path| path.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    paths_refer_to_same_file(path1, path2, false)
+        && (name(path1) == name(path2)
+            // E.g. "é" as one or two characters on macOS
+            || cfg!(unix)
+                && FileInformation::from_path(path1, false)
+                    .is_ok_and(|info| info.number_of_links() == 1))
 }
 
 /// Decide whether source and destination files are the same and
@@ -2328,19 +2340,37 @@ fn handle_existing_dest(
         .into());
     }
 
-    if options.update != UpdateMode::IfOlder {
+    // `--remove-destination` copies the backup instead.
+    let renames_dest = options.attributes_only
+        && options.overwrite != OverwriteMode::Clobber(ClobberMode::RemoveDestination);
+    if options.update != UpdateMode::IfOlder || renames_dest {
         options.overwrite.verify(dest, options.debug)?;
     }
 
     let mut is_dest_removed = false;
     let backup_path = backup_control::get_backup_path(options.backup, dest, &options.backup_suffix);
     if let Some(backup_path) = &backup_path {
-        if backup_would_destroy_source(source, dest, &options.backup_suffix, options.backup, true) {
+        let stat_source = || get_metadata(source, options.dereference(source_in_command_line));
+        stat_source().map_err(|err| {
+            CpError::IoErrContext(
+                err,
+                translate!("cp-error-cannot-stat-context", "source" => source.quote()),
+            )
+        })?;
+        if backup_would_destroy_source(source, dest, &options.backup_suffix, options.backup, true)
+            || (renames_dest && may_be_same_entry(source, backup_path))
+        {
             return Err(translate!("cp-error-backing-up-destroy-source", "dest" => dest.quote(), "source" => source.quote())
             .into());
         }
-        is_dest_removed = dest.is_symlink();
+        is_dest_removed = renames_dest || dest.is_symlink();
         backup_dest(dest, backup_path, is_dest_removed)?;
+        // The source is gone if it was `dest` (e.g. with "é" in another form), or behind that symlink.
+        if is_dest_removed && stat_source().is_err() {
+            fs::rename(backup_path, dest)?;
+            return Err(translate!("cp-error-backing-up-destroy-source", "dest" => dest.quote(), "source" => source.quote())
+            .into());
+        }
     }
     if !is_dest_removed {
         delete_dest_if_needed_and_allowed(
@@ -2890,6 +2920,7 @@ fn copy_file(
 
     if initial_dest_metadata.is_some()
         && options.attributes_only
+        && (options.backup == BackupMode::None || may_be_same_entry(source, dest))
         && source_is_symlink
         && !matches!(
             options.overwrite,
@@ -2944,6 +2975,31 @@ fn copy_file(
         })?
     };
 
+    // With a backup, `--attributes-only` renames `dest` and creates it anew.
+    // `dest` stays if it's the source, a folder, or not older with `-u`.
+    let renames_dest = options.attributes_only
+        && options.backup != BackupMode::None
+        && backup_path.is_none()
+        && !initial_dest_metadata.as_ref().is_some_and(Metadata::is_dir)
+        && !may_be_same_entry(source, dest)
+        && match &initial_dest_metadata {
+            Some(md) if options.update == UpdateMode::IfOlder => {
+                source_metadata.modified()? > md.modified()?
+            }
+            md => md.is_some(),
+        };
+    if renames_dest {
+        backup_path =
+            handle_existing_dest(source, dest, options, source_in_command_line, copied_files)?;
+    }
+
+    let restore_dest = || {
+        renames_dest
+            && backup_path
+                .as_ref()
+                .is_some_and(|backup_path| fs::rename(backup_path, dest).is_ok())
+    };
+
     let dest_metadata = dest.symlink_metadata().ok();
 
     let dest_permissions = calculate_dest_permissions(
@@ -2966,7 +3022,10 @@ fn copy_file(
         symlinked_files,
         source_in_command_line,
         created_parent_dirs,
-    )?;
+    )
+    .inspect_err(|_| {
+        restore_dest();
+    })?;
 
     if options.verbose && performed_action != PerformedAction::Skipped {
         print_verbose_output(
@@ -3031,10 +3090,12 @@ fn copy_file(
     // preserved, but keep the copied data when preserving other attributes
     // (e.g. xattrs) fails.
     copy_attributes_result.inspect_err(|err| {
-        if matches!(
-            err,
-            CpError::SelinuxContext(_) | CpError::SelinuxContextIoErr(..)
-        ) && fs::File::create(dest).is_err()
+        if !restore_dest()
+            && matches!(
+                err,
+                CpError::SelinuxContext(_) | CpError::SelinuxContextIoErr(..)
+            )
+            && fs::File::create(dest).is_err()
         {
             // The permissions applied above may lack the write bit (e.g. a
             // read-only source), making the truncating open fail. Restore

@@ -10393,3 +10393,58 @@ fn test_cp_attributes_only_backup_same_file_other_unicode_form(#[case] has_hard_
 
     assert_eq!(at.read("\u{e9}"), "content");
 }
+
+#[test]
+#[cfg(all(unix, not(target_os = "android"), not(wasi_runner)))]
+fn test_cp_attributes_only_backup_of_hard_links() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a", "content");
+    at.hard_link("a", "b");
+    at.mkdir("target");
+    at.write("target/a", "old a");
+    at.write("target/b", "old b");
+    ucmd.args(&["-ab", "--attributes-only", "a", "b", "target"])
+        .succeeds()
+        .no_output();
+    assert_eq!(at.read("target/a~"), "old a");
+    assert_eq!(at.read("target/b~"), "old b");
+    assert_eq!(at.read("target/b"), "");
+    assert_eq!(at.metadata("target/a").ino(), at.metadata("target/b").ino());
+}
+
+#[test]
+#[cfg(all(unix, not(wasi_runner)))]
+fn test_cp_attributes_only_backup_unreadable_source() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a", "a");
+    at.set_mode("a", 0o000);
+    at.write("b", "b");
+
+    ucmd.args(&["--attributes-only", "--backup", "a", "b"])
+        .fails_with_code(1);
+    assert_eq!(at.read("b"), "b");
+    assert!(!at.file_exists("b~"));
+}
+
+/// The backup is a second name of the source, so nothing is lost.
+#[test]
+#[cfg(not(any(target_os = "android", wasi_runner)))]
+fn test_cp_attributes_only_backup_of_hard_link_with_same_name() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("a");
+    at.mkdir("b");
+    at.write("a/file", "content");
+    at.hard_link("a/file", "b/file");
+
+    ucmd.args(&["--attributes-only", "--backup=simple", "a/file", "b/file"])
+        .succeeds()
+        .no_output();
+    assert_eq!(at.read("a/file"), "content");
+    assert_eq!(at.read("b/file~"), "content");
+    assert_eq!(at.read("b/file"), "");
+}

@@ -2219,11 +2219,16 @@ fn paths_are_distinct_entries(source: &Path, dest: &Path) -> bool {
 }
 
 /// Whether both paths could be the same directory entry: the same file, with only one link
-/// or the same name (in any case). A hard link with another name isn't.
+/// or the same folder and name (in any case). Other hard links aren't.
 fn may_be_same_entry(path1: &Path, path2: &Path) -> bool {
     let name = |path: &Path| path.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let parent = |path: &Path| path.parent().map(|p| Path::new(".").join(p));
+    let is_same_folder = || match (parent(path1), parent(path2)) {
+        (Some(parent1), Some(parent2)) => paths_refer_to_same_file(parent1, parent2, true),
+        _ => false,
+    };
     paths_refer_to_same_file(path1, path2, false)
-        && (name(path1) == name(path2)
+        && (name(path1) == name(path2) && is_same_folder()
             // E.g. "é" as one or two characters on macOS
             || cfg!(unix)
                 && FileInformation::from_path(path1, false)
@@ -2945,6 +2950,23 @@ fn copy_file(
                     )
                 })?,
         ) {
+            // Without a backup, the content of `dest` would be lost.
+            if options.attributes_only
+                && options.backup != BackupMode::None
+                && initial_dest_metadata
+                    .as_ref()
+                    .is_some_and(|md| !md.is_dir())
+                && backup_path.is_none()
+                && !may_be_same_entry(new_source, dest)
+            {
+                backup_path = handle_existing_dest(
+                    source,
+                    dest,
+                    options,
+                    source_in_command_line,
+                    copied_files,
+                )?;
+            }
             fs::hard_link(new_source, dest)?;
 
             if options.verbose {
@@ -2989,6 +3011,10 @@ fn copy_file(
             md => md.is_some(),
         };
     if renames_dest {
+        // Keep `dest` if the source can't be read. (Opening a FIFO could block.)
+        if source_metadata.is_file() {
+            fs::File::open(source).map_err(|e| CpError::SourceOpenError(e, context.to_owned()))?;
+        }
         backup_path =
             handle_existing_dest(source, dest, options, source_in_command_line, copied_files)?;
     }

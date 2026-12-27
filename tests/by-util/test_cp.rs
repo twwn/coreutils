@@ -10448,3 +10448,28 @@ fn test_cp_attributes_only_backup_of_hard_link_with_same_name() {
     assert_eq!(at.read("b/file~"), "content");
     assert_eq!(at.read("b/file"), "");
 }
+
+#[test]
+fn test_cp_attributes_only_backup_with_missing_source() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("b", "old");
+
+    ucmd.args(&["--attributes-only", "--backup", "missing", "b"])
+        .fails();
+
+    assert_eq!(at.read("b"), "old");
+    assert!(!at.file_exists("b~"));
+}
+
+#[test]
+fn test_cp_attributes_only_backup_keeps_backup_of_directory() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a", "new");
+    at.mkdir_all("dir/a");
+    at.write("dir/a~", "older");
+
+    ucmd.args(&["--attributes-only", "--backup", "a", "dir"])
+        .fails();
+
+    assert_eq!(at.read("dir/a~"), "older");
+}

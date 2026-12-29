@@ -1032,16 +1032,16 @@ fn test_nonexistent_file_not_owned_by_egid() {
 #[uutests::wasi_ignore(NoUidGid)]
 #[test]
 #[cfg(not(windows))]
-#[cfg_attr(
-    target_os = "android",
-    ignore = "no system binary needed for this test"
-)]
 fn test_file_not_owned_by_egid() {
     let target_file = if cfg!(target_os = "freebsd") {
         // The coreutils test runner user has a primary group id of "wheel",
         // which matches the gid of /bin/sh, so use /sbin/shutdown which has gid
         // of "operator".
         "/sbin/shutdown"
+    } else if cfg!(target_os = "android") {
+        // /bin/sh belongs to the group "shell", which is the primary group of
+        // `adb shell`, so use a file which has gid of "root".
+        "/system/etc/hosts"
     } else {
         "/bin/sh"
     };

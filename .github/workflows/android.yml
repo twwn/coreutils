@@ -67,6 +67,7 @@ jobs:
       uses: reactivecircus/android-emulator-runner@v2.38.0
       with:
         api-level: 28
+        cores: 4 # the default is 2
         disable-animations: true
         emulator-options: -no-metrics -no-window -noaudio -no-boot-anim -camera-back none -gpu off
         target: google_apis # default breaks some tests

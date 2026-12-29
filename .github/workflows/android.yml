@@ -56,7 +56,7 @@ jobs:
             [ .[] | select(.executable != null) | .executable | select(test("/coreutils$") | not) ]
             | unique
             | .[]
-            ' | sed 's#^.*$#adb push & /data/local/tmp/tester\nadb shell "cd /data/local/tmp \&\& umask 022 \&\& /data/local/tmp/tester"#' > tests.sh
+            ' | sed 's#^.*$#adb push & /data/local/tmp/tester\nadb shell "cd /data/local/tmp \&\& umask 022 \&\& /data/local/tmp/tester $*"#' > tests.sh
         cat tests.sh
     - name: Enable KVM (hardware acceleration)
       run: |
@@ -80,3 +80,19 @@ jobs:
           adb push tests/fixtures/. /data/local/tmp/tests/fixtures/
           adb push target/x86_64-linux-android/debug/coreutils /data/local/tmp/coreutils
           sh -e ./tests.sh
+    - name: cksum and wc tests on API 37
+      uses: reactivecircus/android-emulator-runner@v2.38.0
+      with:
+        api-level: "37.0"
+        cores: 4
+        disable-animations: true
+        emulator-options: -no-metrics -no-window -noaudio -no-boot-anim -camera-back none -gpu off
+        target: google_apis
+        arch: x86_64
+        script: |
+          adb root
+          adb wait-for-device shell setenforce 0
+          adb unroot
+          adb wait-for-device push tests/fixtures/. /data/local/tmp/tests/fixtures/
+          adb push target/x86_64-linux-android/debug/coreutils /data/local/tmp/coreutils
+          sh -e ./tests.sh test_cksum:: test_wc::
